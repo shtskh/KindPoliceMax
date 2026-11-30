@@ -38,9 +38,13 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 from config import settings, validate_settings
+from content.education import (
+    ACADEMIES_ORDERED, ACADEMY_BY_KEY, KIND_SINGULAR, KIND_TITLES,
+)
 from content.help_content import (
-    ABOUT_TEXT, DISCLAIMER, EDUCATION_INFO, EMERGENCY_PHONES,
-    SITUATION_BY_KEY, SITUATIONS, TRUST_PHONES,
+    ABOUT_TEXT, DISCLAIMER, EDUCATION_FAQ, EDUCATION_INFO,
+    EDUCATION_SELECTION, EDUCATION_SPECIALTIES, EDUCATION_STEPS,
+    EMERGENCY_PHONES, SITUATION_BY_KEY, SITUATIONS, TRUST_PHONES,
     URUI_ADMISSION, URUI_ADMISSION_URL, URUI_FAQ,
 )
 from content.resources_seed import build_seed_resources, seed_counts
@@ -563,10 +567,21 @@ def show_resource_category(update: MaxUpdate, key: str, page: int) -> None:
 
     rows.append([callback_button("⬅️ Категории", "m:res")])
 
+    # Про «федеральные источники кнопками выше» писали всегда, а у
+    # вузов таких записей нет ни одной: у каждого вуза есть регион.
+    # Получался экран, который обещает кнопки, которых на нём нет.
     caption = f"<b>{_CATEGORY_LABELS[category]}</b>\n\n"
-    caption += (f"Федеральные источники — кнопками выше.\n"
-                f"Ниже выберите регион ({len(regions)} доступно):"
-                if regions else "Выберите источник:")
+    if federal and regions:
+        caption += (f"Федеральные источники — кнопками выше.\n"
+                    f"Ниже выберите регион ({len(regions)} доступно):")
+    elif regions:
+        caption += f"Выберите регион ({len(regions)} доступно):"
+    else:
+        caption += "Выберите источник:"
+    if category == ResourceCategory.INSTITUTE.value:
+        caption += ("\n\n<i>Нужен список всех вузов сразу — "
+                    "в разделе «Учёба в МВД России».</i>")
+        rows.append([callback_button("🎓 Все вузы списком", "m:edu")])
     reply(update, caption, rows)
 
 
@@ -589,10 +604,112 @@ def show_resource_region(update: MaxUpdate, key: str, index: int) -> None:
 
 # -- учёба в МВД России -----------------------------------------------------
 
+BACK_TO_EDU = [callback_button("⬅️ Учёба в МВД России", "m:edu")]
+
+# Порядок групп на экране: сначала то, что чаще ищут абитуриенты.
+_EDU_KINDS: tuple[str, ...] = ("университет", "академия", "институт",
+                               "ДПО", "филиал")
+_EDU_KIND_BY_INDEX = {str(i): kind for i, kind in enumerate(_EDU_KINDS)}
+_EDU_KIND_ICON = {"университет": "🏛", "академия": "🎓", "институт": "📘",
+                  "ДПО": "📈", "филиал": "📍"}
+
+
+def _academies_of(kind: str) -> list:
+    return [a for a in ACADEMIES_ORDERED if a.kind == kind]
+
+
 def show_education(update: MaxUpdate) -> None:
-    reply(update, EDUCATION_INFO, [
-        [callback_button("🏛 УрЮИ МВД России: поступление", "m:urui")],
-        [callback_button("🎓 Список вузов", "r:edu:0")],
+    """Точка входа в раздел: группы вузов и справочные материалы."""
+    rows = []
+    for index, kind in enumerate(_EDU_KINDS):
+        found = _academies_of(kind)
+        if not found:
+            continue
+        rows.append([callback_button(
+            f"{_EDU_KIND_ICON[kind]} {KIND_TITLES[kind]} — {len(found)}",
+            f"edu:k:{index}")])
+    rows += [
+        [callback_button("📝 Как поступить: порядок действий", "edu:steps")],
+        [callback_button("🩺 Отбор: ВВК, психология, физподготовка",
+                         "edu:sel")],
+        [callback_button("📚 Чему учат и сколько учиться", "edu:spec")],
+        [callback_button("❓ Частые вопросы", "edu:faq")],
+        [callback_button("📍 Вузы по регионам", "r:edu:0")],
+        BACK_TO_MENU,
+    ]
+    reply(update, EDUCATION_INFO, rows)
+
+
+def show_academy_kind(update: MaxUpdate, index: str) -> None:
+    """Список вузов одной группы — кнопкой на каждый вуз."""
+    kind = _EDU_KIND_BY_INDEX.get(index)
+    if not kind:
+        reply(update, "Такой группы нет — откройте раздел заново.",
+              [BACK_TO_EDU, BACK_TO_MENU])
+        return
+
+    found = _academies_of(kind)
+    lines = [f"{_EDU_KIND_ICON[kind]} <b>{html.escape(KIND_TITLES[kind])}</b>",
+             ""]
+    for academy in found:
+        where = academy.city or academy.region
+        lines.append(f"• {html.escape(academy.name)}"
+                     + (f" — {html.escape(where)}" if where else ""))
+    lines += ["", "Нажмите на вуз, чтобы открыть карточку с адресом сайта."]
+
+    rows = [[callback_button(a.short, f"edu:v:{a.key}")] for a in found]
+    rows += [BACK_TO_EDU, BACK_TO_MENU]
+    reply(update, "\n".join(lines), rows)
+
+
+def show_academy(update: MaxUpdate, key: str) -> None:
+    """Карточка вуза: что это, где находится, куда идти за подробностями."""
+    academy = ACADEMY_BY_KEY.get(key)
+    if academy is None:
+        reply(update, "Вуз не найден — откройте список заново.",
+              [BACK_TO_EDU, BACK_TO_MENU])
+        return
+
+    # Город и субъект рядом: «Барнаул · Алтайский край». Для городов
+    # федерального значения субъект повторять незачем, а у филиалов
+    # города может не быть вовсе.
+    parts = [p for p in (academy.city, academy.region) if p]
+    if len(parts) == 2 and parts[0] == parts[1]:
+        parts.pop()
+    where = " · ".join(parts)
+    text = (f"{_EDU_KIND_ICON[academy.kind]} <b>"
+            f"{html.escape(academy.name)}</b>\n\n")
+    if where:
+        text += f"📍 {html.escape(where)}\n"
+    text += f"🏷 {html.escape(KIND_SINGULAR[academy.kind])}\n\n"
+    text += ("Раздел для поступающих на сайтах вузов МВД России "
+             "называется «Поступление» или «Абитуриенту» — там перечень "
+             "специальностей этого года, предметы ЕГЭ и контакты "
+             "приёмной комиссии.\n\n"
+             "Направление на учёбу всё равно оформляется через кадровое "
+             "подразделение территориального органа МВД России по месту "
+             "жительства.")
+
+    rows = []
+    if academy.admission_url:
+        rows.append([link_button("🌐 Поступление", academy.admission_url)])
+    rows.append([link_button("🌐 Официальный сайт", academy.url)])
+    if academy.key == "uryui":
+        rows.append([callback_button("🏛 Подробно о поступлении в УрЮИ",
+                                     "m:urui")])
+    rows.append([callback_button("📝 Как поступить: порядок действий",
+                                 "edu:steps")])
+    index = str(_EDU_KINDS.index(academy.kind))
+    rows.append([callback_button(f"⬅️ {KIND_TITLES[academy.kind]}",
+                                 f"edu:k:{index}")])
+    rows.append(BACK_TO_MENU)
+    reply(update, text, rows)
+
+
+def show_education_article(update: MaxUpdate, text: str) -> None:
+    reply(update, text, [
+        [callback_button("🎓 Список вузов", "edu:k:0")],
+        BACK_TO_EDU,
         BACK_TO_MENU,
     ])
 
@@ -600,8 +717,9 @@ def show_education(update: MaxUpdate) -> None:
 def show_urui(update: MaxUpdate) -> None:
     reply(update, URUI_ADMISSION, [
         [link_button("🌐 Сайт УрЮИ: «Поступление»", URUI_ADMISSION_URL)],
-        [callback_button("❓ Частые вопросы", "m:urui:faq")],
-        [callback_button("🎓 Другие вузы МВД России", "r:edu:0")],
+        [callback_button("❓ Частые вопросы об УрЮИ", "m:urui:faq")],
+        [callback_button("🎓 Другие вузы МВД России", "edu:k:2")],
+        BACK_TO_EDU,
         BACK_TO_MENU,
     ])
 
@@ -610,6 +728,7 @@ def show_urui_faq(update: MaxUpdate) -> None:
     reply(update, URUI_FAQ, [
         [link_button("🌐 Сайт УрЮИ: «Поступление»", URUI_ADMISSION_URL)],
         [callback_button("⬅️ Поступление в УрЮИ", "m:urui")],
+        BACK_TO_EDU,
         BACK_TO_MENU,
     ])
 
@@ -1788,6 +1907,18 @@ def _open_section(update: MaxUpdate, payload: str) -> None:
         show_urui(update)
     elif payload == "m:urui:faq":
         show_urui_faq(update)
+    elif payload == "edu:steps":
+        show_education_article(update, EDUCATION_STEPS)
+    elif payload == "edu:sel":
+        show_education_article(update, EDUCATION_SELECTION)
+    elif payload == "edu:spec":
+        show_education_article(update, EDUCATION_SPECIALTIES)
+    elif payload == "edu:faq":
+        show_education_article(update, EDUCATION_FAQ)
+    elif payload.startswith("edu:k:"):
+        show_academy_kind(update, payload[6:])
+    elif payload.startswith("edu:v:"):
+        show_academy(update, payload[6:])
     elif payload == "m:reg":
         show_region_picker(update)
     elif payload == "m:about":

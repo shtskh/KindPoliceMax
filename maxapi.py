@@ -36,6 +36,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import requests
 
@@ -80,8 +81,52 @@ def callback_button(text: str, payload: str) -> dict:
     return {"type": "callback", "text": text, "payload": payload}
 
 
+def ascii_url(url: str) -> str:
+    """
+    Приводит адрес к чистому ASCII (punycode для кириллического домена).
+
+    Сайты вузов МВД живут на кириллических доменах: урюи.мвд.рф,
+    мосу.мвд.рф и так далее. Такой адрес, поставленный в кнопку как
+    есть, в MAX не открывается — кнопка либо не приходит вовсе, либо
+    нажатие ничего не делает: адрес с не-ASCII символами в поле url
+    некорректен. В punycode тот же адрес остаётся рабочим, а браузер
+    показывает его пользователю снова по-русски.
+
+    Путь и параметры кодируются отдельно: в них кириллица тоже
+    встречается («…/Абитуриенту»), и там нужен не punycode, а
+    процентное кодирование.
+
+    Разобрать адрес может не получиться (пустая строка, мусор в
+    справочнике) — тогда возвращаем как было: пусть лучше кнопка
+    ведёт не туда, чем падает отправка всего раздела.
+    """
+    if not url or url.isascii():
+        return url
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+        encoded_host = host.encode("idna").decode("ascii") if host else ""
+        if parts.port:
+            encoded_host = f"{encoded_host}:{parts.port}"
+        if parts.username:
+            credentials = parts.username
+            if parts.password:
+                credentials += f":{parts.password}"
+            encoded_host = f"{credentials}@{encoded_host}"
+        return urlunsplit((
+            parts.scheme,
+            encoded_host,
+            quote(parts.path, safe="/%"),
+            quote(parts.query, safe="=&%"),
+            quote(parts.fragment, safe="%"),
+        ))
+    except (UnicodeError, ValueError):
+        logger.warning("Не удалось привести адрес к ASCII: %s", url)
+        return url
+
+
 def link_button(text: str, url: str) -> dict:
-    return {"type": "link", "text": text, "url": url}
+    return {"type": "link", "text": text, "url": ascii_url(url)}
 
 
 def keyboard(rows: Iterable[Iterable[dict]]) -> dict:

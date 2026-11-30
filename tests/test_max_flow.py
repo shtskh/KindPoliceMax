@@ -45,8 +45,9 @@ os.environ["AI_PROVIDER_API_KEY"] = ""
 import max_bot  # noqa: E402
 from config import settings  # noqa: E402
 from content.help_content import SITUATIONS  # noqa: E402
+from content.education import ACADEMY_BY_KEY  # noqa: E402
 from content.resources_seed import build_seed_resources  # noqa: E402
-from maxapi import MESSAGE_LIMIT, parse_update  # noqa: E402
+from maxapi import MESSAGE_LIMIT, ascii_url, parse_update  # noqa: E402
 from storage import db  # noqa: E402
 from storage.models import BotUser, UserRole  # noqa: E402
 
@@ -143,6 +144,10 @@ class RecordingBot:
                     if button.get("payload"):
                         out.append(button["payload"])
         return out
+
+    def buttons(self) -> list[list[dict]]:
+        """Все ряды кнопок из ответов — вместе с кнопками-ссылками."""
+        return [row for m in self.sent for row in m["buttons"]]
 
     def button_labels(self) -> list[str]:
         return [b.get("text", "") for m in self.sent
@@ -266,9 +271,46 @@ def scenario_public() -> None:
         check_outgoing(f"памятка {situation.key}")
 
     press("m:edu")
-    check("учёба: раздел открылся", "Поступление" in recorder.all_text)
-    check("учёба: есть выход на УрЮИ", "m:urui" in recorder.payloads())
+    check("учёба: раздел открылся", "Учёба в МВД России" in recorder.all_text)
+    check("учёба: группы вузов на экране",
+          all(f"edu:k:{i}" in recorder.payloads() for i in range(5)))
+    check("учёба: есть порядок поступления",
+          "edu:steps" in recorder.payloads())
     check_outgoing("учёба в МВД России")
+
+    # Раньше «Список вузов» открывал перечень РЕГИОНОВ, и самих вузов
+    # на экране не было ни одного. Теперь на каждый вуз своя кнопка.
+    seen_keys: set[str] = set()
+    for group in range(5):
+        press(f"edu:k:{group}")
+        text = recorder.all_text
+        check(f"группа {group}: заголовок", bool(text.strip()))
+        for payload in recorder.payloads():
+            if payload.startswith("edu:v:"):
+                seen_keys.add(payload[6:])
+        check_outgoing(f"группа вузов {group}")
+    check("учёба: все вузы кнопками",
+          seen_keys == set(ACADEMY_BY_KEY),
+          f"не хватает {sorted(set(ACADEMY_BY_KEY) - seen_keys)[:3]}")
+
+    for key, academy in ACADEMY_BY_KEY.items():
+        press(f"edu:v:{key}")
+        text = recorder.all_text
+        urls = [b["url"] for row in recorder.buttons() for b in row
+                if b.get("type") == "link"]
+        check(f"карточка {key}: название", academy.name in text)
+        check(f"карточка {key}: ссылка на сайт",
+              any(u == ascii_url(academy.url) for u in urls), str(urls))
+        check(f"карточка {key}: адрес в ASCII",
+              all(u.isascii() for u in urls), str(urls))
+
+    for payload, needle in (("edu:steps", "порядок действий"),
+                            ("edu:sel", "Военно-врачебная комиссия"),
+                            ("edu:spec", "Правоохранительная деятельность"),
+                            ("edu:faq", "Частые вопросы")):
+        press(payload)
+        check(f"справка {payload}", needle in recorder.all_text)
+        check_outgoing(f"справка {payload}")
 
     # Данные взяты с урюи.мвд.рф: предельный возраст, срок обращения,
     # телефон приёмной комиссии и минимальные баллы ЕГЭ. Если раздел
@@ -361,7 +403,7 @@ def scenario_word_commands() -> None:
         ("телефоны", "112"),
         ("Экстренные телефоны", "телефоны доверия"),
         ("новости", "новост"),
-        ("поступление", "m:urui"),
+        ("поступление", "Учёба в МВД России"),
         ("урюи", "Уральский юридический институт"),
         ("что делать", "Выберите ситуацию"),
         ("о проекте", "О проекте"),

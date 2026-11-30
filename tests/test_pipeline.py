@@ -1933,7 +1933,7 @@ def test_terminology() -> None:
 
     section("Официальная терминология")
 
-    files = ["content/help_content.py"]
+    files = ["content/help_content.py", "content/education.py"]
     for extra in ("max_bot.py", "bot.py"):
         if pathlib.Path(extra).exists():
             files.append(extra)
@@ -2142,6 +2142,240 @@ def test_prevention_and_framing() -> None:
     check("старого шаблона с улицей больше нет",
           "calm everyday street scene" not in (offline_a or ""))
 
+    # --- Ложные предупреждения, пойманные на живых лентах 30.11.2026 ---
+    #
+    # Три разных промаха, и все три находились только на реальных
+    # текстах: синтетические примеры в тестах были слишком «чистыми».
+    from pipeline.ranking import (
+        PREVENTION_LENGTH_BASE, PREVENTION_THRESHOLD, prevention_threshold,
+    )
+
+    # 1. Очерк про отдел на десять тысяч знаков упоминает по дороге и
+    #    «безопасный счёт», и «аферистов» — и набирал балл 74, обгоняя
+    #    настоящий разбор схемы.
+    long_feature = raw(
+        "И вершины покоряются стражам порядка",
+        "В самом сердце Зауралья несут службу сотрудники отдела. "
+        "Участковый спас заблудившегося подростка, вернул потерянное "
+        "животное, помог пенсионерке. Изъято имущество, возбуждено "
+        "уголовное дело о мошенничестве, составлены протоколы, ведётся "
+        "розыск. Отдельно сотрудники рассказывают гражданам про "
+        "безопасный счёт, на который аферисты просят перевести деньги. "
+        * 40,
+    )
+    check("длинный очерк не считается предупреждением",
+          not is_prevention(long_feature),
+          f"p={prevention_score(long_feature)} "
+          f"порог={prevention_threshold(long_feature)}")
+    check("порог растёт вместе с длиной текста",
+          prevention_threshold(long_feature) > PREVENTION_THRESHOLD)
+    check("короткий текст сохраняет базовый порог",
+          prevention_threshold(raw("Т", "к" * 200)) == PREVENTION_THRESHOLD)
+
+    # 2. Сводка о задержании курьера: слово «аферистов» стоит в
+    #    заголовке, а общее правило «в заголовке вдвое» удваивало и
+    #    слова темы — сводка снова оказывалась предупреждением.
+    arrest = raw(
+        "Полицией задержана «секретный курьер» аферистов",
+        "Сотрудники задержали курьера, который забирал деньги у "
+        "потерпевших. Возбуждено уголовное дело. " * 4,
+    )
+    check("сводка о задержании курьера — не предупреждение",
+          not is_prevention(arrest), f"p={prevention_score(arrest)}")
+
+    # 3. Обратная ошибка: настоящие предупреждения набирали ноль,
+    #    потому что в словаре были «схема обмана» и «схему обмана», но
+    #    не «схем обмана», а «вербовки» не было вовсе.
+    legend = raw(
+        "МВД предупреждает! «Медицинская легенда» — одна из самых "
+        "убедительных схем обмана",
+        "Злоумышленники звонят от имени поликлиники и просят назвать "
+        "код из СМС, чтобы «подтвердить запись к врачу». " * 4,
+    )
+    check("«МВД предупреждает» распознаётся", is_prevention(legend),
+          f"p={prevention_score(legend)}")
+
+    recruit = raw(
+        "Вербовка подростков в интернете — не иди на поводу у преступников",
+        "Подросткам предлагают лёгкий заработок за передачу банковских "
+        "карт. Объясните ребёнку, чем это заканчивается. " * 4,
+    )
+    check("предупреждение о вербовке распознаётся", is_prevention(recruit),
+          f"p={prevention_score(recruit)}")
+
+    # Настоящее предупреждение должно обгонять сводку в очереди.
+    check("разбор схемы идёт раньше сводки о задержании",
+          score_item(legend) > score_item(arrest),
+          f"{score_item(legend)} против {score_item(arrest)}")
+    check("разбор схемы идёт раньше очерка",
+          score_item(legend) > score_item(long_feature),
+          f"{score_item(legend)} против {score_item(long_feature)}")
+
+
+def test_season_and_links() -> None:
+    """
+    Время года в кадре и кириллические адреса в кнопках.
+
+    Две живые жалобы. Первая: 30 ноября, когда снег лежит почти везде,
+    генератор рисовал жёлтую листву — сезон считался по месяцу одной
+    таблицей на всю страну, а при отсутствующей дате по умолчанию
+    брался июнь. Вторая: на вкладке с вузами «не появляются сайты» —
+    в кнопку уходил адрес вида https://урюи.мвд.рф, а не-ASCII адрес
+    в поле url некорректен.
+    """
+    from dataclasses import dataclass
+    from datetime import datetime
+
+    from content.education import ALL_ACADEMIES, ACADEMY_BY_KEY
+    from maxapi import ascii_url, link_button
+    from pipeline.image_prompt import (
+        _FRAMING_VARIANTS, _LIGHT_VARIANTS, _WINTER_LIGHT_VARIANTS,
+        _climate, _deep_winter, _is_snowy, build_image_prompt, season_for,
+    )
+
+    section("Время года в кадре и адреса в кнопках")
+
+    @dataclass
+    class Item:
+        id: str = "i"
+        title: str = ""
+        raw_text: str = ""
+        region: str | None = None
+        city: str | None = None
+        published_at: object = None
+        verification_notes: str = ""
+        tags: list | None = None
+
+    def item(text: str, region: str | None = None, when=None) -> Item:
+        return Item(id=text, title=text, raw_text=text + " " * 300,
+                    region=region, published_at=when)
+
+    # -- климатические пояса -----------------------------------------
+    check("Мурманск — снежный пояс",
+          _climate("Мурманская область") == "snowy")
+    check("Якутия — снежный пояс",
+          _climate("Республика Саха (Якутия)") == "snowy")
+    check("Краснодарский край — мягкая зима",
+          _climate("Краснодарский край") == "mild")
+    check("Крым — мягкая зима", _climate("Республика Крым") == "mild")
+    check("Тульская область — средняя полоса",
+          _climate("Тульская область") == "middle")
+    check("регион не указан — средняя полоса", _climate(None) == "middle")
+
+    # -- календарь ----------------------------------------------------
+    jan = datetime(2026, 1, 15)
+    jul = datetime(2026, 7, 15)
+    nov = datetime(2026, 11, 30)
+    oct_ = datetime(2026, 10, 20)
+
+    _, north_oct = season_for(item("помогли", "Мурманская область", oct_))
+    check("на севере в октябре уже снег", _is_snowy(north_oct), north_oct)
+
+    _, mid_oct = season_for(item("помогли", "Тульская область", oct_))
+    check("в средней полосе в октябре снега нет", not _is_snowy(mid_oct),
+          mid_oct)
+
+    _, mid_nov = season_for(item("помогли", "Тульская область", nov))
+    check("в средней полосе в конце ноября снег есть", _is_snowy(mid_nov),
+          mid_nov)
+    check("конец ноября — ещё не глубокая зима",
+          not _deep_winter(mid_nov), mid_nov)
+
+    _, south_jan = season_for(item("помогли", "Краснодарский край", jan))
+    check("на юге в январе снега нет", not _is_snowy(south_jan), south_jan)
+
+    _, mid_jan = season_for(item("помогли", "Тульская область", jan))
+    check("в январе в средней полосе зима", _deep_winter(mid_jan), mid_jan)
+
+    _, mid_jul = season_for(item("помогли", "Тульская область", jul))
+    check("в июле лето", "summer" in mid_jul, mid_jul)
+
+    # -- текст новости главнее календаря ------------------------------
+    _, snow_south = season_for(
+        item("вытолкали машину из сугроба", "Краснодарский край", jul))
+    check("сугроб в тексте перевешивает июль и юг",
+          _deep_winter(snow_south), snow_south)
+
+    _, ice = season_for(item("гололёд на трассе", "Ростовская область", jul))
+    check("гололёд — тоже зима", _deep_winter(ice), ice)
+
+    _, fire = season_for(item("помогли на пожаре", "Тульская область", jul))
+    check("«пожар» не принимается за жару", "summer" in fire, fire)
+
+    _, heat = season_for(item("в жару помогли туристам",
+                              "Тульская область", nov))
+    check("«в жару» переводит кадр в лето", "summer" in heat, heat)
+
+    _, drown = season_for(item("спасли тонувшего мужчину",
+                               "Тульская область", nov))
+    check("утопающий не делает кадр летним", _is_snowy(drown), drown)
+
+    # -- даты нет вовсе ------------------------------------------------
+    _, undated = season_for(item("помогли жительнице", "Тульская область"))
+    check("без даты сезон берётся по сегодняшнему дню, а не по июню",
+          "summer" not in undated or datetime.now().month in (6, 7, 8),
+          undated)
+
+    # -- зимний хвост промпта ------------------------------------------
+    winter_prompt = build_image_prompt(
+        item("вытолкали машину из сугроба", "Тульская область", jan)) or ""
+    check("зимой промпт требует снег", "snow" in winter_prompt)
+    check("зимой промпт запрещает зелень",
+          "No green grass" in winter_prompt)
+    summer_prompt = build_image_prompt(
+        item("помогли дойти до дома", "Тульская область", jul)) or ""
+    check("летом запрета на зелень нет",
+          "No green grass" not in summer_prompt)
+
+    # -- зимний свет ----------------------------------------------------
+    winter_lights = {en for _, en in _WINTER_LIGHT_VARIANTS}
+    used = {build_image_prompt(
+        item(f"сугроб и случай номер {n}", "Тульская область", jan)) or ""
+        for n in range(24)}
+    check("зимой берётся зимний набор света",
+          any(any(light in prompt for light in winter_lights)
+              for prompt in used))
+
+    # -- разнообразие ---------------------------------------------------
+    check("ракурсов стало больше десяти", len(_FRAMING_VARIANTS) > 10,
+          str(len(_FRAMING_VARIANTS)))
+    check("состояний света больше шести", len(_LIGHT_VARIANTS) > 6,
+          str(len(_LIGHT_VARIANTS)))
+    heads = {(build_image_prompt(
+        item(f"сотрудники помогли в случае {n}", "Тульская область", jul)
+    ) or "").split(".")[0] for n in range(16)}
+    check("в ленте из шестнадцати новостей кадры разные",
+          len(heads) >= 8, f"уникальных {len(heads)}")
+
+    # -- адреса в кнопках ------------------------------------------------
+    check("кириллический домен переводится в punycode",
+          ascii_url("https://урюи.мвд.рф")
+          == "https://xn--h1api9b.xn--b1aew.xn--p1ai")
+    check("латинский адрес не трогаем",
+          ascii_url("https://max.ru/mvd") == "https://max.ru/mvd")
+    check("путь кодируется отдельно",
+          ascii_url("https://урюи.мвд.рф/Postuplenie").endswith(
+              ".xn--p1ai/Postuplenie"))
+    check("кнопка отдаёт уже закодированный адрес",
+          link_button("Сайт", "https://мосу.мвд.рф")["url"].isascii())
+    check("пустой адрес не ломает кнопку", ascii_url("") == "")
+
+    # -- справочник вузов -------------------------------------------------
+    check("вузов и филиалов двадцать девять", len(ALL_ACADEMIES) == 29,
+          str(len(ALL_ACADEMIES)))
+    check("ключи вузов уникальны",
+          len(ACADEMY_BY_KEY) == len(ALL_ACADEMIES))
+    check("у каждого вуза есть сайт",
+          all(a.url.startswith("https://") for a in ALL_ACADEMIES))
+    check("адрес каждого вуза приводится к ASCII",
+          all(ascii_url(a.url).isascii() for a in ALL_ACADEMIES))
+    check("у каждого вуза есть регион",
+          all(a.region for a in ALL_ACADEMIES))
+    check("у головных организаций указан город",
+          all(a.city for a in ALL_ACADEMIES if a.kind != "филиал"))
+    check("ключ вуза влезает в payload кнопки",
+          all(len(f"edu:v:{a.key}") <= 64 for a in ALL_ACADEMIES))
+
 
 def main() -> int:
     tests = (
@@ -2153,6 +2387,7 @@ def main() -> int:
         test_data_dir, test_live_delivery, test_graphic_filter,
         test_donation_and_uniform, test_sources_and_panel,
         test_terminology, test_prevention_and_framing,
+        test_season_and_links,
     )
 
     for test in tests:

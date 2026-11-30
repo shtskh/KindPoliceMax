@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from datetime import date
 
 from config import settings
 from logging_setup import get_logger
@@ -75,9 +76,11 @@ SYSTEM_PROMPT = """
 - Атмосферу: спокойная, рабочая, человечная.
 - Русские реалии: панельные дома, «Лада», берёзы, зимняя слякоть.
 
-РАКУРС
-Ракурс и свет заданы в задании ниже. Следуй им, если они не
-противоречат новости; если противоречат — следуй новости.
+РАКУРС И ВРЕМЯ ГОДА
+Ракурс, свет и время года заданы в задании ниже. Следуй им, если они
+не противоречат новости; если противоречат — следуй новости.
+Время года назови в описании прямо: снег, голые ветки, зелень, жёлтая
+листва. Генератор без такого указания рисует лето.
 
 ОБЯЗАТЕЛЬНЫЕ ОГРАНИЧЕНИЯ (нарушать нельзя)
 - Люди только со спины, издалека или не в фокусе. Никаких узнаваемых
@@ -136,6 +139,21 @@ _SUFFIX_BASE = (
 )
 # Общая часть про символику: экипировку подставляет detect_unit,
 # а вот знаки различия в любом случае остаются неразборчивыми.
+# Зимой генератор всё равно норовит подставить зелёную траву: в
+# обучающих данных уличных кадров летом на порядок больше. Поэтому
+# зимний кадр отдельно запрещает зелень и требует снег.
+_SUFFIX_WINTER = (
+    " Winter scene: snow on the ground and on every horizontal surface, "
+    "bare branches, people in heavy winter clothing, cold desaturated "
+    "palette. No green grass, no foliage, no summer light."
+)
+
+_SUFFIX_SLUSH = (
+    " Early winter: the first wet snow over dark ground, grey slush at "
+    "the kerbs, bare branches, people already in winter coats. "
+    "No green grass, no foliage, no summer light."
+)
+
 _SUFFIX_NO_INSIGNIA = (
     "Seen from behind or at a distance. The uniform is complete: "
     "shoulder boards, the round patch high on the left sleeve and the "
@@ -199,6 +217,30 @@ _FRAMING_VARIANTS: tuple[tuple[str, str], ...] = (
     ("средний план со спины, человек уходит вглубь кадра",
      "Medium shot from behind, the subject walking away into the depth "
      "of the frame."),
+    ("вид через заиндевевшее или залитое дождём стекло",
+     "Seen through a frosted or rain-streaked window, the glass texture "
+     "sharp and the scene beyond it soft."),
+    ("деталь на первом плане крупно, событие мелко на втором",
+     "A foreground detail very large and sharp, the actual event small "
+     "and distant behind it."),
+    ("следы, колея или борозда на земле, уходящие вглубь кадра",
+     "Tracks, tyre ruts or footprints leading away into the depth of "
+     "the frame, no people visible."),
+    ("вид в зеркале заднего вида или в боковом зеркале",
+     "The scene reflected in a car's rear-view or wing mirror, the "
+     "mirror frame in shot."),
+    ("смазанное движение, длинная выдержка",
+     "Slight motion blur from a long exposure, the static parts of the "
+     "frame sharp."),
+    ("снятый сквозь ветки, забор или решётку",
+     "Shot through bare branches, a fence or railings in the immediate "
+     "foreground."),
+    ("разложенные на столе предметы, съёмка строго сверху",
+     "Objects laid out on a table, shot straight down from directly "
+     "above, flat and even."),
+    ("широкий план, фигуры мелко, много воздуха и неба",
+     "Very wide shot, the figures small in the frame, a lot of sky and "
+     "empty space above them."),
 )
 
 _LIGHT_VARIANTS: tuple[tuple[str, str], ...] = (
@@ -214,6 +256,29 @@ _LIGHT_VARIANTS: tuple[tuple[str, str], ...] = (
      "blue hour, lit windows against dark blue air"),
     ("ночь, мокрый асфальт, отражения огней",
      "night, wet asphalt, reflections of lights on the road"),
+    ("серое утро, низкие облака, плоский свет",
+     "grey morning, low cloud, flat shadowless light"),
+    ("косое солнце в конце дня, тёплые пятна на стенах",
+     "low late-day sun, warm patches on the walls"),
+)
+
+# Зимой к обычному набору добавляются свои состояния света: без них
+# «ясный день, резкие тени» на снегу выглядит как летний кадр.
+_WINTER_LIGHT_VARIANTS: tuple[tuple[str, str], ...] = (
+    ("идёт снег, крупные хлопья в воздухе",
+     "snow falling, large flakes visible in the air, everything softened"),
+    ("мороз, пар в воздухе, иней на поверхностях",
+     "hard frost, breath and exhaust steaming in the air, rime on every "
+     "surface"),
+    ("низкое зимнее солнце, длинные синие тени на снегу",
+     "low winter sun, long blue shadows across the snow"),
+    ("ранние зимние сумерки, жёлтые окна и фонари над снегом",
+     "early winter dusk, yellow windows and street lamps over the snow"),
+    ("пасмурный зимний день, белое небо сливается со снегом",
+     "overcast winter day, white sky merging with the snow, almost no "
+     "shadows"),
+    ("ночь, снег в свете фар",
+     "night, falling snow lit by headlights"),
 )
 
 # Кадры для предупреждений о мошенничестве. Сотрудников здесь обычно
@@ -313,7 +378,8 @@ def wants_warning_frame(item) -> bool:
 
 
 def prompt_suffix(unit_look: str | None = None, *,
-                  with_officers: bool = True) -> str:
+                  with_officers: bool = True, winter: bool = False,
+                  slush: bool = False) -> str:
     """
     Хвост, который добавляется к любому промпту: повторяет ключевые
     требования на языке генератора, потому что часть моделей следует
@@ -323,13 +389,15 @@ def prompt_suffix(unit_look: str | None = None, *,
     форму в таком хвосте нельзя, иначе генератор всё равно втащит в
     кадр человека в кителе.
     """
+    season = (_SUFFIX_WINTER if winter
+              else _SUFFIX_SLUSH if slush else "")
     if not with_officers:
-        return (f"{_SUFFIX_BASE} {_UNIT_NONE} "
+        return (f"{_SUFFIX_BASE} {_UNIT_NONE}{season} "
                 "No readable text, no logos, no watermarks.")
     look = unit_look or _UNIT_DEFAULT
     tail = (_SUFFIX_WITH_INSIGNIA if settings.ai_image_show_insignia
             else _SUFFIX_NO_INSIGNIA)
-    return f"{_SUFFIX_BASE} {look} {tail}"
+    return f"{_SUFFIX_BASE} {look} {tail}{season}"
 
 
 def system_prompt() -> str:
@@ -449,14 +517,143 @@ def detect_unit(item) -> tuple[str | None, str]:
     return None, _UNIT_DEFAULT
 
 
-def _season_hint(month: int) -> str:
-    if month in (12, 1, 2):
-        return "winter, snow on the ground"
-    if month in (3, 4, 5):
-        return "early spring, wet pavement"
-    if month in (6, 7, 8):
-        return "summer, green trees"
-    return "autumn, yellow leaves"
+# --------------------------------------------------------------------------
+# Время года
+# --------------------------------------------------------------------------
+#
+# Прежняя версия делила год на четыре равные части по месяцу и для
+# всей страны разом. В итоге 30 ноября, когда снег лежит от Калининграда
+# до Камчатки, генератор рисовал «autumn, yellow leaves»: на картинке
+# золотая листва, в новости — гололёд и сугробы. А если даты у новости
+# не было вовсе, месяц по умолчанию брался шестой, и зимняя новость
+# иллюстрировалась летом.
+#
+# Теперь сезон считается по трём вещам, в порядке убывания надёжности:
+#   1) сам текст новости — если в нём снег, мороз или гололёд, спорить
+#      с ним незачем;
+#   2) регион — в Мурманске и Якутии снег ложится в октябре, в
+#      Краснодаре его может не быть и в январе;
+#   3) месяц публикации, а если даты нет — сегодняшний.
+
+# Север, Сибирь, Дальний Восток: устойчивый снег с октября по апрель.
+_REGIONS_SNOWY = (
+    "мурманск", "архангельск", "ненецк", "коми", "карели",
+    "ямало", "ханты", "саха", "якут", "чукот", "магадан", "камчат",
+    "красноярск", "иркутск", "забайкал", "бурят", "тыва", "хакас",
+    "республика алтай", "алтайский край", "томск", "кемеров", "кузбас",
+    "новосибирск", "омск", "тюмен", "свердлов", "челябинск", "курган",
+    "сахалин", "амурск", "хабаровск", "еврейск", "пермск", "удмурт",
+    "киров", "вологод", "костром",
+)
+
+# Юг: зима без устойчивого снежного покрова.
+_REGIONS_MILD = (
+    "краснодар", "крым", "севастопол", "ставропол", "адыге", "дагестан",
+    "ингушет", "кабардино", "карачаево", "осети", "чеченск", "калмык",
+    "астрахан", "ростовск", "донецк", "луганск", "запорожск", "херсонск",
+)
+
+# Слова ищем от начала корня: «жар» внутри «пожара» означает ровно
+# обратное тому, что нужно, а «снег» в «снегопаде» — то же самое.
+# Отсюда проверка на границу слова слева.
+_SNOW_RE = re.compile(
+    r"(?<![а-яё])("
+    r"снег|снеж|сугроб|мороз|гололёд|гололед|гололедиц|метел|пург|буран|"
+    r"снегопад|наледь|сосульк|зимн|замёрз|замерз|обледене|прорубь|"
+    r"полынь|каток|отопительн|лыж|санк"
+    r")", re.IGNORECASE)
+
+_HEAT_RE = re.compile(
+    r"(?<![а-яё])("
+    r"жар|зной|купал|купани|пляж|загорал|сенокос|урожай|ягод|грибник|"
+    r"грибам"
+    r")", re.IGNORECASE)
+
+
+def _climate(region: str | None) -> str:
+    """Снежный север, мягкий юг или средняя полоса."""
+    name = (region or "").lower()
+    if any(word in name for word in _REGIONS_MILD):
+        return "mild"
+    if any(word in name for word in _REGIONS_SNOWY):
+        return "snowy"
+    return "middle"
+
+
+# Что рисовать в каждом месяце для каждого пояса: (по-русски, по-английски).
+_SEASONS: dict[str, tuple[str, str]] = {
+    "deep_winter": ("зима, лежит снег, голые деревья",
+                    "deep winter, snow lying on the ground and on roofs, "
+                    "bare trees, people in winter coats"),
+    "first_snow": ("первый снег, мокрый снег вперемешку с грязью",
+                   "late autumn turning to winter, the first wet snow "
+                   "over dark ground, slush at the kerbs"),
+    "thaw": ("снег тает, грязная наледь и лужи",
+             "thaw, dirty melting snow, puddles and bare patches of "
+             "ground showing through"),
+    "spring": ("ранняя весна, мокрый асфальт, первая зелень",
+               "early spring, wet pavement, first green buds, no snow"),
+    "summer": ("лето, зелёные деревья",
+               "summer, green trees and dusty warm light"),
+    "autumn": ("осень, жёлтая листва",
+               "autumn, yellow leaves and damp grey air"),
+    "cold_no_snow": ("бесснежная зима, серо, голые деревья",
+                     "a snowless southern winter, bare trees, grey damp "
+                     "air, no snow on the ground"),
+}
+
+_CALENDAR: dict[str, dict[int, str]] = {
+    "snowy": {
+        1: "deep_winter", 2: "deep_winter", 3: "deep_winter",
+        4: "thaw", 5: "spring", 6: "summer", 7: "summer", 8: "summer",
+        9: "autumn", 10: "first_snow", 11: "deep_winter",
+        12: "deep_winter",
+    },
+    "middle": {
+        1: "deep_winter", 2: "deep_winter", 3: "thaw", 4: "spring",
+        5: "spring", 6: "summer", 7: "summer", 8: "summer",
+        9: "autumn", 10: "autumn", 11: "first_snow", 12: "deep_winter",
+    },
+    "mild": {
+        1: "cold_no_snow", 2: "cold_no_snow", 3: "spring", 4: "spring",
+        5: "spring", 6: "summer", 7: "summer", 8: "summer",
+        9: "autumn", 10: "autumn", 11: "autumn", 12: "cold_no_snow",
+    },
+}
+
+
+def season_for(item) -> tuple[str, str]:
+    """
+    Время года для кадра: (описание по-русски, описание по-английски).
+
+    Текст новости главнее календаря: сообщение о том, как инспекторы
+    вытолкали машину из сугроба, иллюстрируется зимой даже в мае —
+    новость могли опубликовать с запозданием.
+    """
+    haystack = " ".join(
+        str(part).lower() for part in
+        (getattr(item, "title", ""), getattr(item, "raw_text", ""))
+        if part
+    )
+    if _SNOW_RE.search(haystack):
+        return _SEASONS["deep_winter"]
+    if _HEAT_RE.search(haystack):
+        return _SEASONS["summer"]
+
+    published = getattr(item, "published_at", None)
+    month = getattr(published, "month", None) or date.today().month
+    key = _CALENDAR[_climate(getattr(item, "region", None))][month]
+    return _SEASONS[key]
+
+
+def _is_snowy(season_en: str) -> bool:
+    """Лежит ли в кадре снег — хоть первый, хоть тающий."""
+    return "snow" in season_en and "no snow" not in season_en
+
+
+def _deep_winter(season_en: str) -> bool:
+    """Настоящая зима, а не первый снег и не слякоть."""
+    return season_en.startswith("deep winter")
 
 
 def _clean(text: str) -> str:
@@ -477,7 +674,8 @@ def build_image_prompt(item) -> str | None:
     if not source_text:
         return None
 
-    month = getattr(getattr(item, "published_at", None), "month", 6) or 6
+    # Время года — по тексту новости, региону и дате (см. season_for).
+    season_ru, season_en = season_for(item)
 
     # Предупреждение о мошенничестве иллюстрируется предметом, а не
     # людьми: сотрудников в такой новости обычно нет вовсе.
@@ -486,16 +684,26 @@ def build_image_prompt(item) -> str | None:
     # Экипировка зависит от службы: инспектор ДПС без
     # салатового жилета на снимке с дороги на себя не похож.
     unit, unit_look = detect_unit(item)
-    suffix = prompt_suffix(unit_look, with_officers=not warning)
+    # Полный зимний хвост — только для настоящей зимы: при первом
+    # снеге и в оттепель требовать сугробы на каждой поверхности
+    # значит спорить с самим описанием сезона.
+    suffix = prompt_suffix(unit_look, with_officers=not warning,
+                           winter=_deep_winter(season_en),
+                           slush=_is_snowy(season_en)
+                           and not _deep_winter(season_en))
 
     framing_ru, framing_en = (_warning_scene(item) if warning
                               else _pick(item, _FRAMING_VARIANTS, "frame"))
-    light_ru, light_en = _pick(item, _LIGHT_VARIANTS, "light")
+    # Зимой берём зимний набор состояний света: «ясный день, резкие
+    # тени» на снегу неотличим от летнего кадра.
+    lights = (_WINTER_LIGHT_VARIANTS if _is_snowy(season_en)
+              else _LIGHT_VARIANTS)
+    light_ru, light_en = _pick(item, lights, "light")
 
     if not settings.ai_configured:
         logger.info("Нет ключа AI — беру обобщённое описание кадра.")
         return (f"{framing_en} {light_en}. "
-                f"A Russian town, {_season_hint(month)}. {suffix}")
+                f"A Russian town, {season_en}. {suffix}")
 
     place = " · ".join(p for p in (getattr(item, "city", None),
                                    getattr(item, "region", None)) if p)
@@ -505,7 +713,7 @@ def build_image_prompt(item) -> str | None:
     )
     user_prompt = (
         f"Место события: {place or 'не указано'}\n"
-        f"Время года: {_season_hint(month)}\n"
+        f"Время года (обязательно покажи это в кадре): {season_ru}\n"
         f"Ракурс и композиция (следуй этому): {framing_ru}\n"
         f"Свет: {light_ru}\n"
         f"{dress}\n\n"
@@ -530,7 +738,7 @@ def build_image_prompt(item) -> str | None:
     except AIProviderError as exc:
         logger.warning("Не удалось сочинить кадр (%s) — беру обобщённый.", exc)
         return (f"{framing_en} {light_en}. "
-                f"A Russian town, {_season_hint(month)}. {suffix}")
+                f"A Russian town, {season_en}. {suffix}")
 
     scene = _clean(scene)
 
@@ -538,8 +746,8 @@ def build_image_prompt(item) -> str | None:
         logger.info("Модель решила, что иллюстрировать нечего — будет карточка.")
         return None
 
-    prompt = f"{scene} {light_en}. {suffix}"
-    logger.info("Кадр для генерации (%s, %s): %s",
+    prompt = f"{scene} {light_en}. {season_en}. {suffix}"
+    logger.info("Кадр для генерации (%s, %s, %s): %s",
                 "предупреждение" if warning else (unit or "служба не определена"),
-                framing_ru[:28], scene[:120])
+                framing_ru[:28], season_ru[:24], scene[:120])
     return prompt
