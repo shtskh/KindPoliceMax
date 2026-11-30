@@ -36,6 +36,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from logging_setup import get_logger
+# ascii_url лежит в maxapi, потому что родился из кнопок мессенджера.
+# Здесь он нужен миграции справочника; обратной зависимости нет —
+# maxapi о хранилище не знает.
+from maxapi import ascii_url
 from storage.models import BotUser, NewsItem, NewsStatus, PublicResource, UserRole
 
 logger = get_logger("db")
@@ -303,6 +307,32 @@ def _drop_legacy_resources(conn: sqlite3.Connection) -> None:
             "Миграция: удалено записей вузов со старыми id: %d",
             cursor.rowcount,
         )
+
+    # Кириллические адреса в базе приводим к punycode.
+    #
+    # Отправляя кнопку, бот кодирует адрес сам, так что внешне всё
+    # работает и так. Но в базе такие строки остались от прежних
+    # версий и от ручных /add_resource, и любое место, где адрес
+    # показывается или сравнивается как текст, видит их в исходном
+    # виде. Чинить это при каждой отправке — лечить следствие:
+    # справочник должен хранить уже готовый адрес.
+    rows = conn.execute(
+        "SELECT id, url FROM public_resources WHERE url IS NOT NULL"
+    ).fetchall()
+    fixed = 0
+    for row in rows:
+        url = row["url"]
+        if url and not url.isascii():
+            encoded = ascii_url(url)
+            if encoded != url:
+                conn.execute(
+                    "UPDATE public_resources SET url = ? WHERE id = ?",
+                    (encoded, row["id"]),
+                )
+                fixed += 1
+    if fixed:
+        logger.info(
+            "Миграция: адресов справочника переведено в punycode: %d", fixed)
 
 
 # --------------------------------------------------------------------------

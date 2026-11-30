@@ -34,6 +34,7 @@
 from __future__ import annotations
 
 from content.education import ALL_ACADEMIES
+from maxapi import ascii_url
 from storage.models import PublicResource, ResourceCategory
 
 # --------------------------------------------------------------------------
@@ -179,7 +180,9 @@ def build_seed_resources() -> list[PublicResource]:
             category=ResourceCategory.INSTITUTE.value,
             region=academy.region,
             name=academy.name,
-            url=academy.url,
+            # В справочник кладём уже готовый ASCII-адрес:
+            # кириллический домен в кнопке мессенджера не работает.
+            url=ascii_url(academy.url),
         ))
 
     return resources

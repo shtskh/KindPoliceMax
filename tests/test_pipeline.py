@@ -2227,6 +2227,7 @@ def test_season_and_links() -> None:
     from datetime import datetime
 
     from content.education import ALL_ACADEMIES, ACADEMY_BY_KEY
+    from content.resources_seed import build_seed_resources
     from maxapi import ascii_url, link_button
     from pipeline.image_prompt import (
         _FRAMING_VARIANTS, _LIGHT_VARIANTS, _WINTER_LIGHT_VARIANTS,
@@ -2375,6 +2376,40 @@ def test_season_and_links() -> None:
           all(a.city for a in ALL_ACADEMIES if a.kind != "филиал"))
     check("ключ вуза влезает в payload кнопки",
           all(len(f"edu:v:{a.key}") <= 64 for a in ALL_ACADEMIES))
+
+    # -- адреса в самой базе ---------------------------------------------
+    #
+    # Кнопку бот кодирует при отправке, поэтому внешне работало и так.
+    # Но в базе от прежних версий и от ручных /add_resource остались
+    # кириллические адреса, и справочник показывал их как есть.
+    import tempfile
+
+    from storage import db as _db
+    from storage.models import PublicResource, ResourceCategory
+
+    path = os.path.join(tempfile.mkdtemp(), "res.db")
+    _db.init_db(path)
+    _db.add_resource(path, PublicResource(
+        id="edu_005", category=ResourceCategory.INSTITUTE.value,
+        region="Алтайский край", name="Старая запись",
+        url="https://бюи.мвд.рф"))
+    _db.add_resource(path, PublicResource(
+        id="manual1", category=ResourceCategory.INSTITUTE.value,
+        region="Москва", name="Добавлено руками",
+        url="https://мосу.мвд.рф/Абитуриенту"))
+    _db.init_db(path)
+    left = _db.list_resources(path)
+    check("запись вуза со старым id удалена миграцией",
+          all(r.id != "edu_005" for r in left), str([r.id for r in left]))
+    check("кириллический адрес в базе переведён в punycode",
+          all(r.url.isascii() for r in left), str([r.url for r in left]))
+    check("путь в адресе тоже закодирован",
+          any("xn--l1aeji" in r.url for r in left), str([r.url for r in left]))
+
+    _db.add_resources_bulk(path, build_seed_resources())
+    seeded = _db.list_resources(path, category=ResourceCategory.INSTITUTE.value)
+    check("справочник кладёт в базу уже ASCII-адреса",
+          all(r.url.isascii() for r in seeded))
 
 
 def main() -> int:

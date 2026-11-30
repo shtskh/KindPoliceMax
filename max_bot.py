@@ -49,7 +49,9 @@ from content.help_content import (
 )
 from content.resources_seed import build_seed_resources, seed_counts
 from logging_setup import setup_logging
-from maxapi import MaxBot, MaxUpdate, callback_button, link_button
+from maxapi import (
+    MaxBot, MaxUpdate, ascii_url, callback_button, link_button,
+)
 from paths import DATA_DIR, PROJECT_ROOT, resolve
 from pipeline import assistant, image_pipeline
 from pipeline.orchestrator import regenerate_image, run_collection_cycle
@@ -585,6 +587,27 @@ def show_resource_category(update: MaxUpdate, key: str, page: int) -> None:
     reply(update, caption, rows)
 
 
+def _resource_row(item) -> list[dict]:
+    """
+    Строка справочника: вуз ведёт в карточку, остальное — прямой ссылкой.
+
+    Почему вуз не ссылкой. Адрес вуза лежит в базе, а база переживает
+    пересборку образа: строка, добавленная прежней версией бота или
+    руками через /add_resource, остаётся как есть и может указывать
+    куда угодно. В разделе «Учёба в МВД России» адрес берётся из кода
+    (content/education.py) и потому всегда верный — именно поэтому там
+    ссылки открывались, а здесь нет.
+
+    Теперь обе ветки сходятся в одной карточке: справочник показывает
+    кнопку с тем же ключом вуза, карточка берёт адрес из кода. Заодно
+    человек видит город и пояснение, а не упирается в ссылку.
+    """
+    key = item.id[4:] if item.id.startswith("edu_") else ""
+    if key and key in ACADEMY_BY_KEY:
+        return [callback_button(ACADEMY_BY_KEY[key].short, f"edu:v:{key}")]
+    return [link_button(item.name, item.url)]
+
+
 def show_resource_region(update: MaxUpdate, key: str, index: int) -> None:
     category = _CATEGORY_KEYS.get(key)
     if not category:
@@ -596,7 +619,7 @@ def show_resource_region(update: MaxUpdate, key: str, index: int) -> None:
 
     region = regions[index]
     items = db.list_resources(settings.db_path, category=category, region=region)
-    rows = [[link_button(item.name, item.url)] for item in items[:12]]
+    rows = [_resource_row(item) for item in items[:12]]
     rows.append([callback_button("⬅️ Назад", f"r:{key}:0")])
     reply(update,
           f"{_CATEGORY_LABELS[category]}\n📍 <b>{html.escape(region)}</b>", rows)
@@ -681,7 +704,11 @@ def show_academy(update: MaxUpdate, key: str) -> None:
             f"{html.escape(academy.name)}</b>\n\n")
     if where:
         text += f"📍 {html.escape(where)}\n"
-    text += f"🏷 {html.escape(KIND_SINGULAR[academy.kind])}\n\n"
+    text += f"🏷 {html.escape(KIND_SINGULAR[academy.kind])}\n"
+    # Адрес ещё и текстом: кнопка открывает его сама, но если в
+    # мессенджере не открылось, человеку есть что скопировать и
+    # набрать руками. Показываем по-русски — так он и написан.
+    text += f"🌐 {html.escape(academy.url.replace('https://', ''))}\n\n"
     text += ("Раздел для поступающих на сайтах вузов МВД России "
              "называется «Поступление» или «Абитуриенту» — там перечень "
              "специальностей этого года, предметы ЕГЭ и контакты "
@@ -815,7 +842,10 @@ def set_region(update: MaxUpdate, index: int) -> None:
         for resource in db.list_resources(
             settings.db_path, category=category, region=region
         )[:4]:
-            rows.append([link_button(f"{prefix} {resource.name}", resource.url)])
+            row = _resource_row(resource)
+            button = row[0]
+            button["text"] = f"{prefix} {button['text']}"
+            rows.append(row)
     rows.append([callback_button("📍 Сменить регион", "gp:0")])
     rows.append(BACK_TO_MENU)
 
@@ -1617,6 +1647,10 @@ def _cmd_add_resource(update: MaxUpdate, args: str) -> None:
     if "t.me/" in url or "telegram.me/" in url:
         reply(update, "Ссылки на Telegram в справочник не добавляются: "
                       "проект работает через MAX."); return
+
+    # Кириллический адрес кодируем сразу при добавлении: иначе он
+    # осядет в базе как есть и будет открываться не везде.
+    url = ascii_url(url)
 
     db.add_resource(settings.db_path, PublicResource(
         id=uuid.uuid4().hex[:12], category=category, region=region,

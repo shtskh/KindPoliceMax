@@ -304,6 +304,33 @@ def scenario_public() -> None:
         check(f"карточка {key}: адрес в ASCII",
               all(u.isascii() for u in urls), str(urls))
 
+
+    # Справочник «Источники → Вузы → регион» раньше давал прямую
+    # ссылку из БАЗЫ, а раздел «Учёба» — адрес из кода. Отсюда и
+    # жалоба: в одном месте сайт открывается, в другом нет. Теперь
+    # обе ветки ведут в одну карточку.
+    press("r:edu:0")
+    region_payloads = [p for p in recorder.payloads() if p.startswith("rr:")]
+    check("справочник вузов даёт регионы", bool(region_payloads))
+    for payload in region_payloads[:4]:
+        press(payload)
+        cards = [p for p in recorder.payloads() if p.startswith("edu:v:")]
+        links = [b for row in recorder.buttons() for b in row
+                 if b.get("type") == "link"]
+        check(f"{payload}: вуз ведёт в карточку", bool(cards))
+        check(f"{payload}: прямых ссылок из базы не осталось", not links,
+              str([b.get("url") for b in links]))
+        check_outgoing(f"справочник вузов {payload}")
+
+    # Тот же вуз из «Мой регион».
+    press("g:0")
+    check("«Мой регион»: вуз ведёт в карточку",
+          any(p.startswith("edu:v:") for p in recorder.payloads()))
+    check("«Мой регион»: канал MAX остаётся ссылкой",
+          any(b.get("type") == "link" and "max.ru" in b.get("url", "")
+              for row in recorder.buttons() for b in row))
+    check_outgoing("мой регион")
+
     for payload, needle in (("edu:steps", "порядок действий"),
                             ("edu:sel", "Военно-врачебная комиссия"),
                             ("edu:spec", "Правоохранительная деятельность"),
