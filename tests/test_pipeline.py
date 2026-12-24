@@ -348,11 +348,49 @@ def test_db() -> None:
 def test_images() -> None:
     from pipeline.image_pipeline import _scene_text, _sniff_extension
     from pipeline.image_render import (
-        CARD_RENDER_AVAILABLE, _format_place, _load_font, _shorten_region,
-        render_news_card,
+        CARD_RENDER_AVAILABLE, _format_place, _load_font, _shield_outline,
+        _shorten_region, render_news_card, shield_icon,
     )
     from pipeline.post_formatting import append_footer_if_missing
     from storage.models import NewsItem
+
+    # --- Значок щита ------------------------------------------------------
+    #
+    # Раньше щит рисовался шестиугольником прямо в нужном размере, и в
+    # шапке карточки (54 пикселя) кромка выходила ступенчатой. Теперь
+    # форма собирается кривыми и уменьшается с запасом.
+    if CARD_RENDER_AVAILABLE:
+        points = _shield_outline(100.0)
+        check("контур щита состоит из кривой, а не из шести точек",
+              len(points) > 60, str(len(points)))
+        xs = [x for x, _ in points]
+        ys = [y for _, y in points]
+        check("щит вписан в квадрат",
+              min(xs) >= 0 and max(xs) <= 100
+              and min(ys) >= 0 and max(ys) <= 100)
+        tip = max(points, key=lambda p: p[1])
+        check("низ щита сходится в точку по центру",
+              abs(tip[0] - 50) < 1.5, str(tip))
+        widest = max(points, key=lambda p: p[0])[0] - min(xs)
+        waist = [p for p in points if abs(p[1] - 70) < 1]
+        if waist:
+            narrow = max(w[0] for w in waist) - min(w[0] for w in waist)
+            check("книзу щит сужается", narrow < widest * 0.92,
+                  f"{narrow:.0f} против {widest:.0f}")
+
+        icon = shield_icon(54, (232, 178, 58))
+        check("значок нужного размера", icon.size == (54, 54), str(icon.size))
+        check("значок с прозрачностью", icon.mode == "RGBA")
+        alphas = [p[3] for p in icon.getdata()]
+        check("значок не пустой", any(a > 0 for a in alphas))
+        check("кромка сглажена: есть полупрозрачные точки",
+              any(0 < a < 255 for a in alphas))
+        check("значок кешируется",
+              shield_icon(54, (232, 178, 58)) is icon)
+        faint = shield_icon(54, (255, 255, 255), alpha=22)
+        check("бледный значок отличается от яркого", faint is not icon)
+        check("прозрачность учтена",
+              max(p[3] for p in faint.getdata()) <= 22)
 
     section("Изображения")
 

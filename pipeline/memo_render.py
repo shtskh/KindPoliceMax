@@ -33,8 +33,8 @@ from logging_setup import get_logger
 from paths import IMAGES_DIR, ensure_dirs
 from pipeline.image_render import (
     CARD_RENDER_AVAILABLE, COLOR_ACCENT, COLOR_BADGE_TEXT, COLOR_BG_BOTTOM,
-    COLOR_BG_TOP, COLOR_TEXT, COLOR_TEXT_MUTED, _add_glow, _draw_shield,
-    _load_font, _vertical_gradient, _wrap_text,
+    COLOR_BG_TOP, COLOR_TEXT, COLOR_TEXT_MUTED, _add_glow, _load_font,
+    _vertical_gradient, _wrap_text, shield_icon,
 )
 
 logger = get_logger("memo_render")
@@ -169,18 +169,23 @@ def render_memo(title: str, signs: list[str], actions: list[str], *,
         _add_glow(canvas, (MEMO_WIDTH - 140, 200), 540, (58, 110, 190), 110)
         _add_glow(canvas, (100, MEMO_HEIGHT - 160), 440, (16, 40, 82), 100)
 
-        shield = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-        _draw_shield(ImageDraw.Draw(shield), MEMO_WIDTH - 130,
-                     MEMO_HEIGHT - 250, 560, (255, 255, 255, 16), width=3)
-        canvas = Image.alpha_composite(canvas.convert("RGBA"),
-                                       shield).convert("RGB")
+        canvas = canvas.convert("RGBA")
+        canvas.alpha_composite(
+            shield_icon(560, (255, 255, 255), alpha=18, stroke=0.024,
+                        inner=False),
+            (MEMO_WIDTH - 130 - 280, MEMO_HEIGHT - 250 - 280),
+        )
+        canvas = canvas.convert("RGB")
         draw = ImageDraw.Draw(canvas)
 
         draw.rectangle([0, 0, MEMO_WIDTH, 10], fill=COLOR_ACCENT)
 
         # Шапка: щит, название канала и ярлык «памятка».
-        _draw_shield(draw, MARGIN + 20, MARGIN + 10, 54, COLOR_ACCENT,
-                     width=4)
+        canvas = canvas.convert("RGBA")
+        canvas.alpha_composite(shield_icon(54, COLOR_ACCENT),
+                               (MARGIN - 6, MARGIN - 18))
+        canvas = canvas.convert("RGB")
+        draw = ImageDraw.Draw(canvas)
         draw.text((MARGIN + 66, MARGIN - 6), "МЫ ВАМ ДОВЕРЯЕМ",
                   font=_load_font(True, 32), fill=COLOR_ACCENT)
 

@@ -179,25 +179,117 @@ def _add_glow(image: "Image.Image", center, radius: int, color, opacity: int):
     return Image.composite(overlay, image, mask)
 
 
-def _draw_shield(draw, cx: int, cy: int, size: int, color, width: int = 5):
+# --------------------------------------------------------------------------
+# Щит
+# --------------------------------------------------------------------------
+#
+# Это узнаваемый ведомственный символ, но НЕ герб и не официальная
+# эмблема МВД России: воспроизводить государственную символику в
+# оформлении неофициального канала нельзя, поэтому форма нейтральная
+# геометрическая.
+#
+# Первая версия рисовала шестиугольник прямыми линиями прямо в нужном
+# размере. В шапке карточки он занимает 54 пикселя, и Pillow рисует
+# полигон без сглаживания — кромка выходила ступенчатой, а сама форма
+# читалась как скруглённый прямоугольник с ямкой снизу.
+#
+# Теперь щит собирается кривыми Безье и рисуется с увеличением, а
+# потом уменьшается до нужного размера: кромка получается гладкой.
+# Готовые значки кешируются — на каждую карточку их два.
+
+
+def _quad(p0, p1, p2, steps: int = 12):
+    out = []
+    for index in range(steps + 1):
+        t = index / steps
+        u = 1 - t
+        out.append((u * u * p0[0] + 2 * u * t * p1[0] + t * t * p2[0],
+                    u * u * p0[1] + 2 * u * t * p1[1] + t * t * p2[1]))
+    return out
+
+
+def _cubic(p0, p1, p2, p3, steps: int = 44):
+    out = []
+    for index in range(steps + 1):
+        t = index / steps
+        u = 1 - t
+        out.append((
+            u ** 3 * p0[0] + 3 * u * u * t * p1[0]
+            + 3 * u * t * t * p2[0] + t ** 3 * p3[0],
+            u ** 3 * p0[1] + 3 * u * u * t * p1[1]
+            + 3 * u * t * t * p2[1] + t ** 3 * p3[1],
+        ))
+    return out
+
+
+def _shield_outline(side: float) -> list[tuple[float, float]]:
+    """Геральдический щит: прямые плечи и длинный сходящийся низ."""
+    left, right = 0.085 * side, 0.915 * side
+    top = 0.040 * side
+    radius = 0.045 * side
+    waist = 0.30 * side
+    tip = (0.5 * side, 0.99 * side)
+
+    points = _quad((left + radius, top), (left, top), (left, top + radius))
+    points.append((left, waist))
+    points += _cubic((left, waist), (left, 0.52 * side),
+                     (0.33 * side, 0.88 * side), tip)
+    points += _cubic(tip, (0.67 * side, 0.88 * side),
+                     (right, 0.52 * side), (right, waist))
+    points.append((right, top + radius))
+    points += _quad((right, top + radius), (right, top),
+                    (right - radius, top))
+    return points
+
+
+def _inset(points, side: float, factor: float):
+    center = side / 2
+    return [(center + (x - center) * factor, center + (y - center) * factor)
+            for x, y in points]
+
+
+_shield_cache: dict = {}
+
+
+def shield_icon(size: int, color, *, alpha: int = 255,
+                stroke: float = 0.085, inner: bool = True):
     """
-    Контур щита — узнаваемый ведомственный символ, но НЕ герб и не
-    официальная эмблема МВД: воспроизводить государственную символику в
-    оформлении неофициального канала нельзя, поэтому рисуем нейтральную
-    геометрическую форму.
+    Значок щита с гладкой кромкой. Возвращает картинку RGBA size×size.
+
+    alpha<255 нужен для бледного водяного знака в углу карточки.
     """
-    half = size / 2
-    top = cy - half
-    bottom = cy + half
-    points = [
-        (cx - half, top + size * 0.06),
-        (cx, top),
-        (cx + half, top + size * 0.06),
-        (cx + half, cy + size * 0.10),
-        (cx, bottom),
-        (cx - half, cy + size * 0.10),
-    ]
-    draw.polygon(points, outline=color, width=width)
+    size = max(8, int(size))
+    key = (size, tuple(color), alpha, round(stroke, 4), inner)
+    cached = _shield_cache.get(key)
+    if cached is not None:
+        return cached
+
+    # Для крупного водяного знака восьмикратный запас не нужен и стоит
+    # заметной памяти: 560 пикселей превратились бы в 4480.
+    factor = 8 if size <= 160 else 3
+    big = size * factor
+    layer = Image.new("RGBA", (big, big), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+
+    points = _shield_outline(big)
+    width = max(1, int(big * stroke))
+    draw.line(points + [points[0]], fill=tuple(color) + (alpha,),
+              width=width, joint="curve")
+    if inner:
+        line = _inset(points, big, 0.72)
+        draw.line(line + [line[0]], fill=tuple(color) + (alpha,),
+                  width=max(1, int(width * 0.45)), joint="curve")
+
+    icon = layer.resize((size, size), Image.LANCZOS)
+    if alpha < 255:
+        # LANCZOS при уменьшении слегка «звенит» и выбивает значения
+        # выше исходных: бледный водяной знак выходил плотнее, чем
+        # просили. Подрезаем по заданному потолку.
+        channels = list(icon.split())
+        channels[3] = channels[3].point(lambda v: min(v, alpha))
+        icon = Image.merge("RGBA", channels)
+    _shield_cache[key] = icon
+    return icon
 
 
 def _wrap_text(text: str, font, max_width: int, draw) -> list[str]:
@@ -437,20 +529,26 @@ def render_news_card(
         draw = ImageDraw.Draw(canvas)
 
         # --- Декор: крупный полупрозрачный щит в правом нижнем углу ---
-        shield_layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-        shield_draw = ImageDraw.Draw(shield_layer)
-        _draw_shield(
-            shield_draw, CARD_WIDTH - 150, CARD_HEIGHT - 230, 560,
-            (255, 255, 255, 22), width=10,
+        canvas = canvas.convert("RGBA")
+        canvas.alpha_composite(
+            shield_icon(560, (255, 255, 255), alpha=22, stroke=0.024,
+                        inner=False),
+            (CARD_WIDTH - 150 - 280, CARD_HEIGHT - 230 - 280),
         )
-        canvas = Image.alpha_composite(canvas.convert("RGBA"), shield_layer).convert("RGB")
+        canvas = canvas.convert("RGB")
         draw = ImageDraw.Draw(canvas)
 
         # --- Верхняя золотая линия и название канала ---
         draw.rectangle([0, 0, CARD_WIDTH, 10], fill=COLOR_ACCENT)
 
         header_font = _load_font(bold=True, size=34)
-        _draw_shield(draw, MARGIN + 20, MARGIN + 12, 54, COLOR_ACCENT, width=4)
+        # Шапку рисуем поверх готового фона: значок — картинка с
+        # прозрачностью, его нельзя положить через ImageDraw.
+        canvas = canvas.convert("RGBA")
+        canvas.alpha_composite(shield_icon(54, COLOR_ACCENT),
+                               (MARGIN - 6, MARGIN - 16))
+        canvas = canvas.convert("RGB")
+        draw = ImageDraw.Draw(canvas)
         draw.text(
             (MARGIN + 66, MARGIN - 8),
             channel_title.upper(),
