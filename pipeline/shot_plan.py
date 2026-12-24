@@ -139,7 +139,9 @@ STORIES: tuple[Story, ...] = (
     Story("medical", (
         "больниц", "скорую", "скорой помощи", "роддом", "врач",
         "медицинск", "инсульт", "инфаркт", "приступ", "сознани",
-        "операц", "задыха", "проглотил", "рожениц", "скорой",
+        "задыха", "проглотил", "рожениц", "скорой",
+        "срочная операц", "на операц", "перенёс операц",
+        "перенесшему операц", "нужна операц",
     ), "довезти до врача", (
         ("приёмный покой ночью, свет из автоматических дверей",
          "A hospital entrance at night, light spilling from automatic "
@@ -701,7 +703,7 @@ class ShotPlan:
 
 
 def build_plan(item, history: dict | None = None, *, winter: bool = False,
-               attempt: int = 0) -> ShotPlan:
+               attempt: int = 0, force: str | None = None) -> ShotPlan:
     """
     Собирает план кадра по новости и истории последних кадров.
 
@@ -715,7 +717,15 @@ def build_plan(item, history: dict | None = None, *, winter: bool = False,
     if attempt:
         seed = f"{seed}#{attempt}"
 
-    story = detect_story(item)
+    # force важнее ключевых слов: категорию новости проставляет
+    # проверка фактов, и она знает про пост больше, чем словарь. Без
+    # этого разбор схемы обмана, где попалось слово «операциях» (по
+    # банковским счетам), уходил в медицинский набор сцен.
+    story = None
+    if force:
+        story = next((s for s in STORIES if s.key == force), None)
+    if story is None:
+        story = detect_story(item)
     scenes = story.scenes if story else GENERIC_SCENES
     story_key = story.key if story else "generic"
     story_title = story.title if story else "обычный день города"

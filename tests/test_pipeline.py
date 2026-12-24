@@ -2603,6 +2603,206 @@ def test_shot_variety() -> None:
         settings.db_path, settings.ai_api_key = saved_db, saved_key
 
 
+def test_prevention_memo() -> None:
+    """
+    Иллюстрация к посту о мошенничестве.
+
+    Живой пост о звонках от лжесиловиков вышел с фотографией
+    заснеженной дороги через лобовое стекло. Причин было две: слово
+    «операциях» (о банковских счетах) затягивало новость в медицинский
+    набор сцен, а к разбору схемы вообще подбиралась фотография, хотя
+    пользы от неё никакой. Теперь у таких постов своя иллюстрация —
+    памятка.
+    """
+    import os
+    import tempfile
+    from dataclasses import dataclass, field
+    from datetime import datetime
+
+    from config import settings
+    from pipeline import shot_plan as sp
+    from pipeline.image_prompt import build_image_prompt, wants_warning_frame
+    from pipeline.memo_render import (
+        FOOTER_TOP, MARGIN, MEMO_HEIGHT, MEMO_WIDTH, _fit_body, _fit_title,
+        render_memo,
+    )
+    from pipeline.memo_text import FALLBACKS, _parse, fallback_memo
+    from storage import db
+
+    section("Памятка к постам о схемах обмана")
+
+    LNR = ("Одной из распространённых схем дистанционного мошенничества "
+           "стали телефонные звонки от лжесотрудников силовых ведомств. "
+           "Злоумышленники используют авторитет государственных структур, "
+           "чтобы ввести граждан в заблуждение и убедить их передать свои "
+           "сбережения. Сотрудники МВД России предупреждают: аферисты "
+           "представляются сотрудниками ФСБ, сообщают о якобы "
+           "подозрительных операциях по банковским счетам.")
+
+    @dataclass
+    class Item:
+        id: str = "memo"
+        title: str = "Лжесотрудники силовых ведомств"
+        raw_text: str = LNR
+        rewritten_text: str | None = None
+        region: str | None = "Луганская Народная Республика"
+        city: str | None = None
+        published_at: object = field(
+            default_factory=lambda: datetime(2026, 12, 23))
+        verification_notes: str = ""
+        tags: list | None = None
+        source_name: str = "МВД России"
+        source_url: str = "https://example.invalid/1"
+        image_path: str | None = None
+
+    item = Item()
+
+    # -- сюжет не уезжает в медицину ---------------------------------------
+    story = sp.detect_story(item)
+    check("разбор схемы обмана распознан как предупреждение",
+          story is not None and story.key == "prevention",
+          story.key if story else "generic")
+    check("«операциях» по счетам не тянет в медицинский набор",
+          (sp.detect_story(Item(
+              raw_text="Полицейские сообщили о подозрительных операциях "
+                       "по банковским счетам обманутых граждан " * 3))
+           or sp.STORIES[0]).key != "medical")
+    check("новость о схеме признана предупреждением",
+          wants_warning_frame(item))
+
+    # Даже если бы слова подвели, категория важнее словаря.
+    forced = sp.build_plan(Item(raw_text="Сотрудники помогли " * 40),
+                           force="prevention")
+    check("сюжет можно задать принудительно",
+          forced.fingerprint["story"] == "prevention")
+
+    # -- запасные памятки ---------------------------------------------------
+    cases = [
+        ("Аферисты представляются сотрудниками ФСБ",
+         "Звонки от имени силовых ведомств"),
+        ("Просят назвать код из СМС для записи к врачу",
+         "Просят назвать код из СМС"),
+        ("Убеждают перевести деньги на безопасный счёт",
+         "Предлагают перевести деньги на «безопасный счёт»"),
+        ("К дому приехал курьер забрать деньги",
+         "За деньгами приезжает курьер"),
+        ("Прислали ссылку на поддельные госуслуги",
+         "Взлом личного кабинета и поддельные ссылки"),
+        ("Подросткам предлагают лёгкий заработок за передачу карт",
+         "Подросткам предлагают лёгкий заработок"),
+        ("Неизвестная схема без примет", "Как не попасться на уловки "
+                                         "мошенников"),
+    ]
+    for text, expected in cases:
+        memo = fallback_memo(Item(title=text, raw_text=text))
+        check(f"памятка «{expected[:34]}»", memo["title"] == expected,
+              memo["title"])
+
+    check("у каждой запасной памятки есть и признаки, и действия",
+          all(len(m["signs"]) >= 2 and len(m["actions"]) >= 2
+              for _, m in FALLBACKS))
+    check("в памятках нет обещаний вернуть деньги",
+          not any("верн" in a.lower() and "деньг" in a.lower()
+                  for _, m in FALLBACKS for a in m["actions"]))
+    check("последняя памятка общая, без примет", FALLBACKS[-1][0] == ())
+
+    # -- разбор ответа модели ----------------------------------------------
+    good = _parse('тут текст {"title": "Схема", "signs": ["раз", "два"], '
+                  '"actions": ["делай"]} и ещё текст')
+    check("JSON из ответа модели разбирается",
+          good is not None and good["title"] == "Схема"
+          and good["signs"] == ["раз", "два"])
+    check("пустой заголовок отбрасывается",
+          _parse('{"title": "", "signs": ["раз"]}') is None)
+    check("мусор отбрасывается", _parse("не json вовсе") is None)
+    check("без признаков и действий памятка не принимается",
+          _parse('{"title": "Схема"}') is None)
+    many = _parse('{"title": "Схема", "signs": ["1","2","3","4","5"], '
+                  '"actions": ["1","2","3","4"]}')
+    check("лишние пункты отрезаются",
+          len(many["signs"]) == 3 and len(many["actions"]) == 3)
+
+    # -- рисование ----------------------------------------------------------
+    from PIL import Image, ImageDraw
+
+    draw = ImageDraw.Draw(Image.new("RGB", (MEMO_WIDTH, MEMO_HEIGHT)))
+    width = MEMO_WIDTH - 2 * MARGIN
+    for _, memo in FALLBACKS:
+        _font, lines, size = _fit_title(draw, memo["title"], width)
+        check(f"заголовок «{memo['title'][:26]}» влезает в три строки",
+              len(lines) <= 3)
+        top = MARGIN + 92 + len(lines) * (size + 12) + 62
+        body, signs, actions, _gap = _fit_body(draw, top, width,
+                                               memo["signs"],
+                                               memo["actions"])
+        check(f"текст «{memo['title'][:26]}» не лезет под подвал",
+              body >= 26 and len(signs) >= 2 and len(actions) >= 2,
+              f"кегль {body}, пунктов {len(signs)}/{len(actions)}")
+
+    out = os.path.join(tempfile.mkdtemp(), "memo.jpg")
+    memo = fallback_memo(item)
+    path = render_memo(memo["title"], memo["signs"], memo["actions"],
+                       output_path=out)
+    check("памятка нарисована", bool(path) and os.path.exists(out))
+    if path:
+        with Image.open(out) as picture:
+            check("размер памятки вертикальный",
+                  picture.size == (MEMO_WIDTH, MEMO_HEIGHT),
+                  str(picture.size))
+    check("без содержания памятка не рисуется",
+          render_memo("", [], []) is None)
+    check("подвал оставляет место тексту", FOOTER_TOP < MEMO_HEIGHT - 100)
+
+    # -- конвейер -----------------------------------------------------------
+    from pipeline import image_pipeline
+
+    folder = tempfile.mkdtemp()
+    saved = (settings.db_path, settings.ai_api_key,
+             settings.prevention_memo)
+    settings.db_path = os.path.join(folder, "memo.db")
+    settings.ai_api_key = ""
+    settings.prevention_memo = True
+    try:
+        db.init_db(settings.db_path)
+        # source_url пустой: иначе конвейер пошёл бы в сеть за снимком
+        # со страницы первоисточника.
+        fresh = Item(source_url="")
+        result = image_pipeline.get_image_for_item(fresh, None)
+        check("конвейер отдаёт памятку",
+              result.notes == "Памятка по схеме обмана", str(result.notes))
+
+        # «Другая иллюстрация» должна дать что-то другое, иначе кнопка
+        # бессмысленна. Повторную генерацию узнаём по allow_original.
+        other = image_pipeline.get_image_for_item(fresh, None,
+                                                  allow_original=False)
+        check("повторная генерация памятку не повторяет",
+              other.notes != "Памятка по схеме обмана", str(other.notes))
+
+        settings.prevention_memo = False
+        off = image_pipeline.get_image_for_item(fresh, None)
+        check("с выключенной настройкой памятки нет",
+              off.notes != "Памятка по схеме обмана", str(off.notes))
+    finally:
+        (settings.db_path, settings.ai_api_key,
+         settings.prevention_memo) = saved
+
+    # -- кадр-фотография для предупреждения остаётся предметным ------------
+    folder = tempfile.mkdtemp()
+    saved_db, saved_key = settings.db_path, settings.ai_api_key
+    settings.db_path = os.path.join(folder, "p.db")
+    settings.ai_api_key = ""
+    try:
+        db.init_db(settings.db_path)
+        prompt = build_image_prompt(item) or ""
+        check("в предметном кадре предупреждения нет сотрудников",
+              "No uniformed officers" in prompt)
+        check("предметный кадр не про дорогу",
+              "road" not in prompt.split(".")[0].lower(),
+              prompt.split(".")[0][:60])
+    finally:
+        settings.db_path, settings.ai_api_key = saved_db, saved_key
+
+
 def main() -> int:
     tests = (
         test_rewrite_sanitizer, test_verify, test_footer, test_db,
@@ -2614,6 +2814,7 @@ def main() -> int:
         test_donation_and_uniform, test_sources_and_panel,
         test_terminology, test_prevention_and_framing,
         test_season_and_links, test_shot_variety,
+        test_prevention_memo,
     )
 
     for test in tests:

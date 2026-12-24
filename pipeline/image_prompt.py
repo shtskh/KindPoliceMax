@@ -575,7 +575,8 @@ def build_image_prompt(item, attempt: int = 0) -> str | None:
     history = _load_history()
     plan = shot_plan.build_plan(item, history,
                                 winter=_is_snowy(season_en),
-                                attempt=attempt)
+                                attempt=attempt,
+                                force="prevention" if warning else None)
     if plan.indoor:
         # Кадр в помещении: зимний хвост с сугробами «на каждой
         # горизонтальной поверхности» внутри кухни не нужен.

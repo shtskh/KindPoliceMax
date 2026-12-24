@@ -46,7 +46,11 @@ from config import settings
 from logging_setup import get_logger
 from paths import IMAGES_DIR, ensure_dirs, resolve, to_relative
 from pipeline.ai_client import AIProviderError, post_json
-from pipeline.image_prompt import build_image_prompt
+from pipeline.image_prompt import (
+    build_image_prompt, wants_warning_frame,
+)
+from pipeline.memo_render import render_memo
+from pipeline.memo_text import build_memo
 from pipeline.image_render import (
     CARD_RENDER_AVAILABLE,
     add_ai_label,
@@ -138,6 +142,16 @@ def get_image_for_item(
             path=None, source="none", notes="Нет текста для составления промпта."
         )
 
+    # Пост о схеме обмана иллюстрируется памяткой: заголовок схемы,
+    # приметы и действия. При повторной генерации (allow_original=False
+    # — модератор нажал «Другая иллюстрация») памятку пропускаем и
+    # идём за предметным кадром, иначе кнопка ничего бы не меняла.
+    if (settings.prevention_memo and allow_original
+            and wants_warning_frame(item)):
+        memo = _render_memo(item)
+        if memo is not None:
+            return memo
+
     if settings.image_generation_configured:
         # Кадр придумывает языковая модель по тексту новости: прямая
         # подстановка новости в генератор даёт бессмысленную картинку,
@@ -187,6 +201,21 @@ def _high_quality_candidates(item: NewsItem, raw_image_url: str | None) -> list[
 
     # Сохраняем порядок, убирая повторы.
     return list(dict.fromkeys(c for c in candidates if c))
+
+def _render_memo(item: NewsItem) -> ImageResult | None:
+    """Памятка по схеме обмана. None — если нарисовать не удалось."""
+    if not CARD_RENDER_AVAILABLE:
+        return None
+    memo = build_memo(item)
+    path = render_memo(memo.get("title", ""), memo.get("signs", []),
+                       memo.get("actions", []))
+    if not path:
+        return None
+    logger.info("Пост о схеме обмана проиллюстрирован памяткой: %s",
+                memo.get("title", ""))
+    return ImageResult(path=path, source="generated",
+                       notes="Памятка по схеме обмана")
+
 
 def _render_card(item: NewsItem, notes: str = "") -> ImageResult:
     if not CARD_RENDER_AVAILABLE:
