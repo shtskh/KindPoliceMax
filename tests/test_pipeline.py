@@ -1993,7 +1993,6 @@ def test_prevention_and_framing() -> None:
     from config import settings
     from pipeline import verify as verify_mod
     from pipeline.image_prompt import (
-        _FRAMING_VARIANTS, _LIGHT_VARIANTS, _WARNING_SCENES, _pick,
         build_image_prompt, prompt_suffix, wants_warning_frame,
     )
     from pipeline.ranking import (
@@ -2107,22 +2106,16 @@ def test_prevention_and_framing() -> None:
           "No recognizable faces" in no_officers
           and "No blood" in no_officers)
 
-    # Один и тот же пост -> тот же ракурс; разные посты -> разные.
-    a = SimpleNamespace(id="aaa", source_url="", title="")
-    b = SimpleNamespace(id="bbb", source_url="", title="")
-    check("ракурс устойчив для одной новости",
-          _pick(a, _FRAMING_VARIANTS, "frame")
-          == _pick(a, _FRAMING_VARIANTS, "frame"))
-    spread = {_pick(SimpleNamespace(id=f"n{i}", source_url="", title=""),
-                    _FRAMING_VARIANTS, "frame")[0] for i in range(40)}
-    check("по ленте ракурсы разные", len(spread) >= 6, str(len(spread)))
-    check("ракурс и свет не связаны",
-          _pick(a, _FRAMING_VARIANTS, "frame")[0]
-          != _pick(a, _LIGHT_VARIANTS, "light")[0])
+    # Выбор кадра переехал в pipeline/shot_plan.py — см. отдельную
+    # проверку test_shot_variety.
+    from pipeline.shot_plan import STORIES
+
+    warnings = next(s for s in STORIES if s.key == "prevention")
     check("для предупреждений свой набор кадров",
-          len(_WARNING_SCENES) >= 6)
+          len(warnings.scenes) >= 6)
     check("предметные кадры не про патруль",
-          all("officer" not in en.lower() for _, en in _WARNING_SCENES))
+          all("officer" not in scene[1].lower()
+              for scene in warnings.scenes))
 
     saved_key = settings.ai_api_key
     settings.ai_api_key = ""
@@ -2230,7 +2223,6 @@ def test_season_and_links() -> None:
     from content.resources_seed import build_seed_resources
     from maxapi import ascii_url, link_button
     from pipeline.image_prompt import (
-        _FRAMING_VARIANTS, _LIGHT_VARIANTS, _WINTER_LIGHT_VARIANTS,
         _climate, _deep_winter, _is_snowy, build_image_prompt, season_for,
     )
 
@@ -2329,24 +2321,15 @@ def test_season_and_links() -> None:
           "No green grass" not in summer_prompt)
 
     # -- зимний свет ----------------------------------------------------
-    winter_lights = {en for _, en in _WINTER_LIGHT_VARIANTS}
+    from pipeline.shot_plan import WINTER_LIGHT
+
+    winter_lights = {en for _, en in WINTER_LIGHT}
     used = {build_image_prompt(
         item(f"сугроб и случай номер {n}", "Тульская область", jan)) or ""
         for n in range(24)}
     check("зимой берётся зимний набор света",
           any(any(light in prompt for light in winter_lights)
               for prompt in used))
-
-    # -- разнообразие ---------------------------------------------------
-    check("ракурсов стало больше десяти", len(_FRAMING_VARIANTS) > 10,
-          str(len(_FRAMING_VARIANTS)))
-    check("состояний света больше шести", len(_LIGHT_VARIANTS) > 6,
-          str(len(_LIGHT_VARIANTS)))
-    heads = {(build_image_prompt(
-        item(f"сотрудники помогли в случае {n}", "Тульская область", jul)
-    ) or "").split(".")[0] for n in range(16)}
-    check("в ленте из шестнадцати новостей кадры разные",
-          len(heads) >= 8, f"уникальных {len(heads)}")
 
     # -- адреса в кнопках ------------------------------------------------
     check("кириллический домен переводится в punycode",
@@ -2412,6 +2395,214 @@ def test_season_and_links() -> None:
           all(r.url.isascii() for r in seeded))
 
 
+def test_shot_variety() -> None:
+    """
+    Разнообразие иллюстраций: сюжет, оси кадра и память о недавних.
+
+    Жалоба была не на ракурс, а на замысел: «идейно очень сильно
+    повторяются». Поэтому проверяем три вещи — что тип события
+    распознаётся и тянет за собой свой набор сцен, что оси кадра
+    независимы, и что подряд идущие посты не получают одну и ту же
+    сцену и один и тот же ракурс.
+    """
+    import os
+    import tempfile
+    from dataclasses import dataclass
+    from datetime import datetime
+
+    from config import settings
+    from pipeline import shot_plan as sp
+    from pipeline.image_prompt import build_image_prompt
+    from storage import db
+
+    section("Разнообразие иллюстраций")
+
+    @dataclass
+    class Item:
+        id: str = "i"
+        title: str = ""
+        raw_text: str = ""
+        region: str | None = None
+        city: str | None = None
+        published_at: object = None
+        verification_notes: str = ""
+        tags: list | None = None
+
+    def item(text: str, ident: str = "", region: str = "Тульская область"):
+        return Item(id=ident or text, title=text,
+                    raw_text=text + " " * 400, region=region,
+                    published_at=datetime(2026, 12, 24))
+
+    # -- тип события ------------------------------------------------------
+    expected = [
+        ("Инспекторы вытолкали машину из сугроба", "road"),
+        ("Спасли из огня пожилую женщину", "fire"),
+        ("Вытащили рыбака из проруби", "water"),
+        ("Довезли роженицу до роддома", "medical"),
+        ("Нашли пропавшего грибника", "missing"),
+        ("Вернули найденный кошелёк", "property"),
+        ("Предупреждение о звонках из банка", "prevention"),
+        ("Провели урок в школе", "children"),
+        ("Сняли кота с дерева", "animals"),
+        ("Наградили сотрудников", "ceremony"),
+    ]
+    for text, want in expected:
+        story = sp.detect_story(item(text))
+        got = story.key if story else "generic"
+        check(f"сюжет «{want}» распознан", got == want, f"получили {got}")
+
+    check("незнакомая новость уходит в общий набор",
+          sp.detect_story(item("Состоялось совещание")) is None)
+
+    # -- наборы -----------------------------------------------------------
+    check("сюжетных типов не меньше десяти", len(sp.STORIES) >= 10,
+          str(len(sp.STORIES)))
+    check("у каждого сюжета хотя бы четыре сцены",
+          all(len(s.scenes) >= 4 for s in sp.STORIES),
+          str([s.key for s in sp.STORIES if len(s.scenes) < 4]))
+    check("сочетаний больше миллиона", sp.combinations() > 1_000_000,
+          f"{sp.combinations()}")
+    check("каждая сцена описана и по-русски, и по-английски",
+          all(len(scene) >= 2 and scene[0] and scene[1]
+              for s in sp.STORIES for scene in s.scenes))
+
+    # Пометки «in» и «out» однажды встали ЗА закрывающую скобку, и в
+    # наборе ракурсов появились одиночные строки: кадр получал ракурс
+    # «o». Проверяем форму записей во всех таблицах.
+    tables = {
+        "ракурсы": sp.FRAMING, "оптика": sp.LENS, "свет": sp.LIGHT,
+        "зимний свет": sp.WINTER_LIGHT, "свет в помещении": sp.INDOOR_LIGHT,
+        "палитры": sp.PALETTE, "моменты": sp.MOMENT,
+        "присутствие": sp.PRESENCE, "общие сцены": sp.GENERIC_SCENES,
+    }
+    for name, table in tables.items():
+        broken = [row for row in table
+                  if not isinstance(row, tuple) or len(row) < 2
+                  or not all(isinstance(part, str) and part for part in row)]
+        check(f"таблица «{name}» без битых записей", not broken,
+              str(broken[:2]))
+    scene_marks = {row[2] for s in sp.STORIES for row in s.scenes
+                   if len(row) > 2}
+    check("у сцен только пометка «in»", scene_marks <= {"in"},
+          str(scene_marks))
+    frame_marks = {row[2] for row in sp.FRAMING if len(row) > 2}
+    check("у ракурсов только пометка «out»", frame_marks <= {"out"},
+          str(frame_marks))
+    check("в помещении остаётся достаточно ракурсов",
+          sum(1 for f in sp.FRAMING if len(f) < 3) >= 12)
+
+    # -- привязка приметы к сцене -----------------------------------------
+    sms = sp.build_plan(item("Мошенники просят назвать код из смс"))
+    check("код из СМС даёт кадр с телефоном",
+          "smartphone" in sms.scene_en.lower(), sms.scene_en[:50])
+    atm = sp.build_plan(item("Пенсионерка сняла накопления в банкомате"))
+    check("банкомат даёт кадр с банкоматом",
+          "cash machine" in atm.scene_en.lower(), atm.scene_en[:50])
+
+    # -- оси независимы ---------------------------------------------------
+    plan = sp.build_plan(item("Инспекторы помогли на дороге"))
+    axes = {plan.framing_ru, plan.lens_ru, plan.light_ru, plan.palette_ru,
+            plan.moment_ru, plan.presence_ru}
+    check("оси кадра не совпадают между собой", len(axes) == 6)
+    check("в плане есть все оси", all(plan.fingerprint.get(a) for a in (
+        "story", "scene", "framing", "lens", "light", "palette", "moment",
+        "presence")))
+
+    # -- кадр в помещении -------------------------------------------------
+    indoor = sp.build_plan(item("Мошенники просят назвать код из смс"))
+    check("кадр в помещении помечен", indoor.indoor)
+    check("в помещении свет комнатный",
+          indoor.light_ru in {ru for ru, _ in sp.INDOOR_LIGHT},
+          indoor.light_ru)
+    outdoor = sp.build_plan(item("Вытолкали машину из сугроба"),
+                            winter=True)
+    check("на улице зимой свет зимний",
+          outdoor.light_ru in {ru for ru, _ in sp.WINTER_LIGHT},
+          outdoor.light_ru)
+    outdoor_only = {row[0] for row in sp.FRAMING if len(row) > 2}
+    indoor_frames = {sp.build_plan(
+        item(f"Мошенники просят код из смс, случай {n}",
+             ident=f"sms-{n}")).framing_ru for n in range(12)}
+    check("в помещении не бывает уличного ракурса",
+          not (indoor_frames & outdoor_only),
+          str(sorted(indoor_frames & outdoor_only)[:2]))
+
+    # Примета указывает на конкретную сцену, но два разбора схемы
+    # подряд не должны получить один и тот же телефон в руке.
+    hist: dict = {}
+    hinted = []
+    for n in range(4):
+        plan = sp.build_plan(item(f"Просят назвать код из смс, случай {n}",
+                                  ident=f"hint-{n}"), hist)
+        hist = sp.remember(hist, plan)
+        hinted.append(plan.scene_ru)
+    check("подсказка не повторяет сцену подряд",
+          all(hinted[i] != hinted[i - 1] for i in range(1, len(hinted))),
+          str(hinted))
+
+    # -- память о недавних кадрах -----------------------------------------
+    history: dict = {}
+    picked = []
+    for n in range(12):
+        plan = sp.build_plan(item(f"Инспекторы помогли на дороге, случай {n}",
+                                  ident=f"road-{n}"), history)
+        history = sp.remember(history, plan)
+        picked.append((plan.scene_ru, plan.framing_ru))
+    scenes = [p[0] for p in picked]
+    framings = [p[1] for p in picked]
+    check("подряд идущие посты не повторяют сцену",
+          all(scenes[i] != scenes[i - 1] for i in range(1, len(scenes))))
+    check("подряд идущие посты не повторяют ракурс",
+          all(framings[i] != framings[i - 1]
+              for i in range(1, len(framings))))
+    check("за двенадцать постов ракурсы не повторились",
+          len(set(framings)) == len(framings),
+          f"уникальных {len(set(framings))}")
+    check("история подрезается",
+          all(len(v) <= sp.HISTORY_LIMIT for v in history.values()))
+    check("список недавних сцен не пуст", sp.recent_scenes(history))
+
+    # -- повторная генерация даёт другой кадр ------------------------------
+    one = sp.build_plan(item("Инспекторы помогли на дороге"), {})
+    again = sp.build_plan(item("Инспекторы помогли на дороге"),
+                          sp.remember({}, one), attempt=1)
+    check("повторная генерация меняет кадр",
+          (one.scene_ru, one.framing_ru) != (again.scene_ru,
+                                             again.framing_ru))
+
+    # -- сквозная проверка на ленте ---------------------------------------
+    path = os.path.join(tempfile.mkdtemp(), "shots.db")
+    saved_db, saved_key = settings.db_path, settings.ai_api_key
+    settings.db_path, settings.ai_api_key = path, ""
+    try:
+        db.init_db(path)
+        feed = [
+            "Инспекторы вытолкали машину из сугроба",
+            "Полицейские спасли из горящего дома семью",
+            "Сотрудники вытащили рыбака из проруби",
+            "Экипаж довёз ребёнка в больницу",
+            "Участковый нашёл заблудившегося пенсионера",
+            "Вернули найденный кошелёк",
+            "Предупреждение о новой схеме обмана",
+            "Урок безопасности в школе",
+            "Сняли кота с дерева",
+            "Наградили сотрудников за спасение",
+            "Поменяли колесо многодетной матери",
+            "Спасли мужчину из горящей квартиры",
+        ]
+        heads = []
+        for index, text in enumerate(feed):
+            prompt = build_image_prompt(item(text, ident=f"feed-{index}"))
+            heads.append((prompt or "").split(".")[0])
+        check("в ленте из двенадцати новостей все кадры разные",
+              len(set(heads)) == len(heads),
+              f"уникальных {len(set(heads))}")
+        check("история кадров сохранилась в базе",
+              bool(db.get_config(path, "image_shot_history")))
+    finally:
+        settings.db_path, settings.ai_api_key = saved_db, saved_key
+
+
 def main() -> int:
     tests = (
         test_rewrite_sanitizer, test_verify, test_footer, test_db,
@@ -2422,7 +2613,7 @@ def main() -> int:
         test_data_dir, test_live_delivery, test_graphic_filter,
         test_donation_and_uniform, test_sources_and_panel,
         test_terminology, test_prevention_and_framing,
-        test_season_and_links,
+        test_season_and_links, test_shot_variety,
     )
 
     for test in tests:

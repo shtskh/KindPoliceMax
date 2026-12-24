@@ -143,7 +143,10 @@ def get_image_for_item(
         # подстановка новости в генератор даёт бессмысленную картинку,
         # потому что новость написана про процессуальные действия, а
         # генератор рисует по визуальному описанию.
-        prompt = build_image_prompt(item)
+        # allow_original=False означает, что модератор нажал «Другая
+        # иллюстрация»: пусть кадр отличается не только случайностью
+        # модели, но и самой постановкой.
+        prompt = build_image_prompt(item, attempt=0 if allow_original else 1)
         if prompt:
             generated, error = _generate_image_remote(prompt)
             if generated:

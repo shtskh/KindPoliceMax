@@ -38,6 +38,7 @@ from config import settings
 from logging_setup import get_logger
 from pipeline.ai_client import AIProviderError, chat
 from pipeline.ranking import is_prevention
+from pipeline import shot_plan
 
 logger = get_logger("image_prompt")
 
@@ -57,15 +58,23 @@ SYSTEM_PROMPT = """
 Только описание сцены, без пояснений и без кавычек.
 
 ГЛАВНОЕ ТРЕБОВАНИЕ — КАДР ИЗ ЭТОЙ НОВОСТИ, А НЕ ВООБЩЕ
-Найди в тексте предмет, место или момент, по которым новость узнаётся:
-велосипед, забор, полынью, банкомат, школьный класс, перевёрнутую
-машину, телефонную трубку. Именно это и должно быть в кадре.
-Иллюстрация, которая подошла бы к любой другой новости, не годится.
+Начни с того, что найди в тексте ОДИН конкретный предмет или место, по
+которому новость узнаётся: буксировочный трос, полынью, детскую
+варежку, домкрат, банкомат, школьный коридор, обгоревший наличник.
+Этот предмет обязан быть в кадре и быть в нём главным. Описание,
+которое подошло бы к любой другой новости, не годится.
 
-ЗАПРЕЩЁННЫЙ ШТАМП
-Двое сотрудников со спины идут по улице или по парку — этот кадр уже
-был сотни раз. Не предлагай его, если в новости речь не идёт прямо о
-патрулировании. Людей в кадре может не быть вовсе.
+В задании ниже дана отправная сцена. Это подсказка, а не приказ: если
+в новости есть предмет точнее — бери его, а сцену подстрой под него.
+
+ЗАПРЕЩЁННЫЕ ШТАМПЫ
+Эти кадры уже были сотни раз, не предлагай их:
+- двое сотрудников со спины идут по улице или по парку;
+- патрульная машина с включёнными мигалками в три четверти;
+- рукопожатие крупным планом в центре кадра;
+- человек в форме, смотрящий вдаль;
+- общий план отдела полиции с крыльцом и вывеской.
+Людей в кадре может не быть вовсе — часто так сильнее.
 
 ЧТО ОПИСЫВАТЬ
 - Место действия из новости: двор, трасса, подъезд, берег реки, лесная
@@ -76,11 +85,19 @@ SYSTEM_PROMPT = """
 - Атмосферу: спокойная, рабочая, человечная.
 - Русские реалии: панельные дома, «Лада», берёзы, зимняя слякоть.
 
-РАКУРС И ВРЕМЯ ГОДА
-Ракурс, свет и время года заданы в задании ниже. Следуй им, если они
-не противоречат новости; если противоречат — следуй новости.
-Время года назови в описании прямо: снег, голые ветки, зелень, жёлтая
-листва. Генератор без такого указания рисует лето.
+КАК СНЯТО
+Ракурс, оптика, свет, цвет, момент и присутствие людей заданы в
+задании ниже. Следуй им, если они не противоречат новости; если
+противоречат — следуй новости. Все шесть параметров должны быть
+слышны в описании, иначе кадр выйдет таким же, как вчерашний.
+
+ВРЕМЯ ГОДА
+Назови его в описании прямо: снег, голые ветки, зелень, жёлтая листва.
+Генератор без такого указания рисует лето.
+
+ЧЕГО УЖЕ НЕ ДОЛЖНО БЫТЬ
+Если в задании приведён список недавних кадров — ни один из них
+повторять нельзя, даже другими словами.
 
 ОБЯЗАТЕЛЬНЫЕ ОГРАНИЧЕНИЯ (нарушать нельзя)
 - Люди только со спины, издалека или не в фокусе. Никаких узнаваемых
@@ -139,6 +156,13 @@ _SUFFIX_BASE = (
 )
 # Общая часть про символику: экипировку подставляет detect_unit,
 # а вот знаки различия в любом случае остаются неразборчивыми.
+# Если сотрудников в кадре быть не должно: предупреждение о схеме
+# обмана иллюстрируется предметом, и человек в кителе там лишний.
+_UNIT_NONE = (
+    "No uniformed officers and no patrol cars in the frame at all — "
+    "this is an object-led illustration."
+)
+
 # Зимой генератор всё равно норовит подставить зелёную траву: в
 # обучающих данных уличных кадров летом на порядок больше. Поэтому
 # зимний кадр отдельно запрещает зелень и требует снег.
@@ -170,192 +194,14 @@ _SUFFIX_WITH_INSIGNIA = (
     "ПОЛИЦИЯ back patch. No other lettering, no watermarks."
 )
 
-
 # --------------------------------------------------------------------------
 # Разнообразие кадров
 # --------------------------------------------------------------------------
 #
-# Предоставленный сам себе генератор рисует один и тот же кадр: двое
-# сотрудников со спины идут по осенней улице. Виноват не он — виноват
-# промпт, в котором не было ни ракурса, ни точки съёмки, зато было
-# «документальная фотография, люди со спины». В ленте из двадцати постов
-# однообразие заметно сильнее любой неточности в форме.
-#
-# Поэтому ракурс и свет выбираются заранее и уходят в задание как
-# требование. Выбор детерминированный, по хешу новости: один и тот же
-# пост при повторной генерации (/regen_image) даст тот же тип кадра,
-# а соседние посты в ленте — разные.
-
-_FRAMING_VARIANTS: tuple[tuple[str, str], ...] = (
-    ("крупный план главного предмета из новости; люди только размытыми "
-     "силуэтами на заднем плане или их нет вовсе",
-     "Tight close-up of the key object from the story, shallow depth of "
-     "field, any people only as blurred shapes far behind."),
-    ("вид из салона автомобиля через лобовое стекло, часть панели в кадре",
-     "Shot from inside a car through the windscreen, part of the "
-     "dashboard visible in the foreground."),
-    ("общий план сверху, с высоты третьего-четвёртого этажа",
-     "High angle from a third-floor window, wide establishing shot of "
-     "the yard below."),
-    ("кадр через дверной проём или оконную раму, рама в кадре",
-     "Framed through a doorway or a window frame, the frame dark in "
-     "the foreground."),
-    ("только руки и предмет, лиц в кадре нет вовсе",
-     "Hands and an object only, cropped at the wrists, no faces in "
-     "frame at all."),
-    ("силуэты против света, длинные тени, контровой свет",
-     "Backlit silhouettes, long shadows, strong rim light."),
-    ("интерьер: дежурная часть, кабинет, подъезд, школьный коридор",
-     "Interior scene — a duty room, an office, a stairwell or a school "
-     "corridor — under fluorescent light."),
-    ("низкая точка съёмки, камера у самой земли",
-     "Very low camera angle, lens close to the ground, foreground "
-     "detail large in frame."),
-    ("отражение в витрине, стекле автомобиля или луже",
-     "The scene seen as a reflection in a shop window, a car window or "
-     "a puddle."),
-    ("средний план со спины, человек уходит вглубь кадра",
-     "Medium shot from behind, the subject walking away into the depth "
-     "of the frame."),
-    ("вид через заиндевевшее или залитое дождём стекло",
-     "Seen through a frosted or rain-streaked window, the glass texture "
-     "sharp and the scene beyond it soft."),
-    ("деталь на первом плане крупно, событие мелко на втором",
-     "A foreground detail very large and sharp, the actual event small "
-     "and distant behind it."),
-    ("следы, колея или борозда на земле, уходящие вглубь кадра",
-     "Tracks, tyre ruts or footprints leading away into the depth of "
-     "the frame, no people visible."),
-    ("вид в зеркале заднего вида или в боковом зеркале",
-     "The scene reflected in a car's rear-view or wing mirror, the "
-     "mirror frame in shot."),
-    ("смазанное движение, длинная выдержка",
-     "Slight motion blur from a long exposure, the static parts of the "
-     "frame sharp."),
-    ("снятый сквозь ветки, забор или решётку",
-     "Shot through bare branches, a fence or railings in the immediate "
-     "foreground."),
-    ("разложенные на столе предметы, съёмка строго сверху",
-     "Objects laid out on a table, shot straight down from directly "
-     "above, flat and even."),
-    ("широкий план, фигуры мелко, много воздуха и неба",
-     "Very wide shot, the figures small in the frame, a lot of sky and "
-     "empty space above them."),
-)
-
-_LIGHT_VARIANTS: tuple[tuple[str, str], ...] = (
-    ("раннее утро, холодный свет",
-     "cold early-morning light, long blue shadows"),
-    ("пасмурный день, мягкий рассеянный свет",
-     "overcast day, soft diffused light, no shadows"),
-    ("вечер, уличные фонари",
-     "evening, warm street lamps against a deep blue sky"),
-    ("ясный день, резкие тени",
-     "clear day, hard sunlight and sharp shadows"),
-    ("сумерки, синий час, светящиеся окна",
-     "blue hour, lit windows against dark blue air"),
-    ("ночь, мокрый асфальт, отражения огней",
-     "night, wet asphalt, reflections of lights on the road"),
-    ("серое утро, низкие облака, плоский свет",
-     "grey morning, low cloud, flat shadowless light"),
-    ("косое солнце в конце дня, тёплые пятна на стенах",
-     "low late-day sun, warm patches on the walls"),
-)
-
-# Зимой к обычному набору добавляются свои состояния света: без них
-# «ясный день, резкие тени» на снегу выглядит как летний кадр.
-_WINTER_LIGHT_VARIANTS: tuple[tuple[str, str], ...] = (
-    ("идёт снег, крупные хлопья в воздухе",
-     "snow falling, large flakes visible in the air, everything softened"),
-    ("мороз, пар в воздухе, иней на поверхностях",
-     "hard frost, breath and exhaust steaming in the air, rime on every "
-     "surface"),
-    ("низкое зимнее солнце, длинные синие тени на снегу",
-     "low winter sun, long blue shadows across the snow"),
-    ("ранние зимние сумерки, жёлтые окна и фонари над снегом",
-     "early winter dusk, yellow windows and street lamps over the snow"),
-    ("пасмурный зимний день, белое небо сливается со снегом",
-     "overcast winter day, white sky merging with the snow, almost no "
-     "shadows"),
-    ("ночь, снег в свете фар",
-     "night, falling snow lit by headlights"),
-)
-
-# Кадры для предупреждений о мошенничестве. Сотрудников здесь обычно
-# нет вовсе: новость не о том, как кого-то спасли, а о том, как устроен
-# обман, и кадр должен показывать его примету — телефон с незнакомым
-# номером, конверт с деньгами, банкомат.
-_WARNING_SCENES: tuple[tuple[str, str], ...] = (
-    ("экран смартфона с входящим вызовом с неизвестного номера, "
-     "телефон в руке, лица нет",
-     "A smartphone held in a hand showing an incoming call from an "
-     "unknown number, the screen glow on the fingers, no face in frame."),
-    ("банковская карта и остывший чай на кухонном столе, вечер",
-     "A bank card on a kitchen table beside a cold cup of tea, evening "
-     "light through the window."),
-    ("пожилой человек со спины у окна со старым телефоном в руке",
-     "An elderly person seen from behind at a window, an old landline "
-     "handset in hand."),
-    ("ноутбук в тёмной комнате, клавиатура подсвечена экраном",
-     "An open laptop in a dark room, the keyboard lit only by the "
-     "screen, an empty chair beside it."),
-    ("дверь квартиры изнутри, дверной глазок, тусклый свет прихожей",
-     "The inside of a flat door with a peephole, dim hallway light, "
-     "coats on a hook."),
-    ("банкомат в освещённом вестибюле, человек со спины",
-     "A cash machine in a lit bank lobby, a person seen from behind."),
-    ("плотный конверт с купюрами на столе рядом с сумкой курьера",
-     "A thick envelope of banknotes on a table next to a courier bag."),
-    ("подъезд жилого дома в сумерках, панель домофона крупно",
-     "An apartment building entrance at dusk, the intercom panel large "
-     "in the foreground."),
-)
-
-# Если сотрудников в кадре быть не должно.
-_UNIT_NONE = (
-    "No uniformed officers and no patrol cars in the frame at all — "
-    "this is an object-led illustration."
-)
-
-
-def _pick(item, variants: tuple, salt: str):
-    """Устойчивый выбор варианта по новости: одна новость — один кадр."""
-    key = (getattr(item, "id", "") or getattr(item, "source_url", "")
-           or getattr(item, "title", "") or "")
-    digest = hashlib.sha1((salt + str(key)).encode("utf-8")).hexdigest()
-    return variants[int(digest[:8], 16) % len(variants)]
-
-
-# Какой предметный кадр к какой схеме обмана. Без этой привязки хеш
-# ставил к новости про код из СМС кадр с дверным глазком: формально
-# разнообразно, по сути мимо. Порядок важен — берётся первое
-# совпадение, поэтому самые характерные приметы стоят выше.
-_WARNING_HINTS: tuple[tuple[tuple[str, ...], int], ...] = (
-    (("код из смс", "назвать код", "позвонил", "звонят", "трубк",
-      "телефонн"), 0),
-    (("реквизит", "банковск карт", "банковской карт", "безопасный счёт",
-      "безопасный счет", "перевела", "перевёл", "перевел"), 1),
-    (("пенсионер", "пожил", "бабушк", "ветеран", "престарел"), 2),
-    (("ссылк", "фишинг", "сайт", "аккаунт", "пароль", "госуслуг",
-      "авторизац", "вредоносн"), 3),
-    (("дверь", "квартир", "пришли домой", "под видом сотрудника соцзащиты"), 4),
-    (("банкомат", "сняла накоплени", "снял накоплени", "наличн"), 5),
-    (("курьер", "конверт", "передать деньги", "передала деньги"), 6),
-    (("подъезд", "домофон", "сосед"), 7),
-)
-
-
-def _warning_scene(item):
-    """Предметный кадр под конкретную схему, иначе — по хешу."""
-    haystack = " ".join(
-        str(part).lower() for part in
-        (getattr(item, "title", ""), getattr(item, "raw_text", ""))
-        if part
-    )
-    for words, index in _WARNING_HINTS:
-        if any(word in haystack for word in words):
-            return _WARNING_SCENES[index]
-    return _pick(item, _WARNING_SCENES, "warn")
+# Ракурс, оптика, свет, цвет, момент, присутствие людей и сама сцена
+# выбираются в pipeline/shot_plan.py: там же лежат сюжетные типы и
+# память о последних кадрах, без которой соседние посты получали
+# один и тот же замысел.
 
 
 def wants_warning_frame(item) -> bool:
@@ -656,6 +502,39 @@ def _deep_winter(season_en: str) -> bool:
     return season_en.startswith("deep winter")
 
 
+# --------------------------------------------------------------------------
+# Память о недавних кадрах
+# --------------------------------------------------------------------------
+#
+# Хеш от номера новости сам по себе не спасает от однообразия: два
+# соседних поста спокойно вытягивают один и тот же ракурс, а через
+# неделю он выпадает в третий раз. Поэтому последние выборы по каждой
+# оси лежат в настройках бота и исключаются из розыгрыша.
+#
+# Сбой чтения или записи истории не должен ронять генерацию: без
+# истории кадр просто выбирается как раньше.
+
+SHOT_HISTORY_KEY = "image_shot_history"
+
+
+def _load_history() -> dict:
+    try:
+        from storage import db
+        value = db.get_config(settings.db_path, SHOT_HISTORY_KEY, {})
+        return value if isinstance(value, dict) else {}
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("История кадров недоступна (%s) — выбираю без неё.", exc)
+        return {}
+
+
+def _save_history(history: dict) -> None:
+    try:
+        from storage import db
+        db.set_config(settings.db_path, SHOT_HISTORY_KEY, history)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Не удалось запомнить кадр (%s).", exc)
+
+
 def _clean(text: str) -> str:
     text = re.sub(r"\s+", " ", text or "").strip()
     text = text.strip('"').strip("'").strip()
@@ -664,11 +543,15 @@ def _clean(text: str) -> str:
     return text
 
 
-def build_image_prompt(item) -> str | None:
+def build_image_prompt(item, attempt: int = 0) -> str | None:
     """
     Описание кадра для генератора. None — если иллюстрировать нечего
     (отчёт, статистика) или модель недоступна и запасной вариант
     отключён настройкой.
+
+    attempt увеличивается при повторной генерации той же новости:
+    вместе с историей недавних кадров это даёт другой кадр, а не ту же
+    картинку с другой случайностью.
     """
     source_text = (item.raw_text or item.title or "").strip()
     if not source_text:
@@ -684,26 +567,33 @@ def build_image_prompt(item) -> str | None:
     # Экипировка зависит от службы: инспектор ДПС без
     # салатового жилета на снимке с дороги на себя не похож.
     unit, unit_look = detect_unit(item)
-    # Полный зимний хвост — только для настоящей зимы: при первом
-    # снеге и в оттепель требовать сугробы на каждой поверхности
-    # значит спорить с самим описанием сезона.
     suffix = prompt_suffix(unit_look, with_officers=not warning,
                            winter=_deep_winter(season_en),
                            slush=_is_snowy(season_en)
                            and not _deep_winter(season_en))
 
-    framing_ru, framing_en = (_warning_scene(item) if warning
-                              else _pick(item, _FRAMING_VARIANTS, "frame"))
-    # Зимой берём зимний набор состояний света: «ясный день, резкие
-    # тени» на снегу неотличим от летнего кадра.
-    lights = (_WINTER_LIGHT_VARIANTS if _is_snowy(season_en)
-              else _LIGHT_VARIANTS)
-    light_ru, light_en = _pick(item, lights, "light")
+    history = _load_history()
+    plan = shot_plan.build_plan(item, history,
+                                winter=_is_snowy(season_en),
+                                attempt=attempt)
+    if plan.indoor:
+        # Кадр в помещении: зимний хвост с сугробами «на каждой
+        # горизонтальной поверхности» внутри кухни не нужен.
+        suffix = prompt_suffix(unit_look, with_officers=not warning)
+    if warning:
+        # Предупреждению положен предметный кадр без людей, какой бы
+        # вариант ни выпал по оси присутствия.
+        plan.presence_ru = "людей в кадре нет вовсе"
+        plan.presence_en = "no people in frame at all"
+
+    _save_history(shot_plan.remember(history, plan))
 
     if not settings.ai_configured:
         logger.info("Нет ключа AI — беру обобщённое описание кадра.")
-        return (f"{framing_en} {light_en}. "
-                f"A Russian town, {season_en}. {suffix}")
+        place_note = ("" if _is_snowy(season_en) or plan.indoor
+                      else f", {season_en}")
+        return (f"{plan.offline_en()} A Russian town{place_note}. "
+                f"{suffix}")
 
     place = " · ".join(p for p in (getattr(item, "city", None),
                                    getattr(item, "region", None)) if p)
@@ -711,13 +601,19 @@ def build_image_prompt(item) -> str | None:
         "Сотрудников в кадре нет — это предметный кадр."
         if warning else f"Как одеты сотрудники: {unit_look}"
     )
+    avoid = shot_plan.recent_scenes(history)
+    avoid_block = ""
+    if avoid:
+        avoid_block = ("\nНедавно уже были такие кадры, не повторяй их:\n"
+                       + "\n".join(f"- {line}" for line in avoid) + "\n")
+
     user_prompt = (
         f"Место события: {place or 'не указано'}\n"
         f"Время года (обязательно покажи это в кадре): {season_ru}\n"
-        f"Ракурс и композиция (следуй этому): {framing_ru}\n"
-        f"Свет: {light_ru}\n"
-        f"{dress}\n\n"
-        f"Новость:\n{source_text[:MAX_NEWS_CHARS]}"
+        f"{plan.directive_ru()}\n"
+        f"{dress}\n"
+        f"{avoid_block}"
+        f"\nНовость:\n{source_text[:MAX_NEWS_CHARS]}"
     )
 
     try:
@@ -737,8 +633,10 @@ def build_image_prompt(item) -> str | None:
         )
     except AIProviderError as exc:
         logger.warning("Не удалось сочинить кадр (%s) — беру обобщённый.", exc)
-        return (f"{framing_en} {light_en}. "
-                f"A Russian town, {season_en}. {suffix}")
+        place_note = ("" if _is_snowy(season_en) or plan.indoor
+                      else f", {season_en}")
+        return (f"{plan.offline_en()} A Russian town{place_note}. "
+                f"{suffix}")
 
     scene = _clean(scene)
 
@@ -746,8 +644,13 @@ def build_image_prompt(item) -> str | None:
         logger.info("Модель решила, что иллюстрировать нечего — будет карточка.")
         return None
 
-    prompt = f"{scene} {light_en}. {season_en}. {suffix}"
-    logger.info("Кадр для генерации (%s, %s, %s): %s",
-                "предупреждение" if warning else (unit or "служба не определена"),
-                framing_ru[:28], season_ru[:24], scene[:120])
+    # Время года отдельной фразой нужно только там, где хвост о нём
+    # молчит: зимний и слякотный хвосты уже описывают снег сами.
+    season_clause = ("" if _is_snowy(season_en) or plan.indoor
+                     else f" {season_en}.")
+    prompt = f"{scene} {plan.tail_en()}{season_clause} {suffix}"
+    logger.info("Кадр (%s | %s | %s | %s): %s",
+                plan.fingerprint["story"],
+                "предупреждение" if warning else (unit or "служба не ясна"),
+                plan.framing_ru[:24], plan.palette_ru[:20], scene[:110])
     return prompt
